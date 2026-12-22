@@ -122,40 +122,38 @@ func TestSelectLatestTime(t *testing.T) {
 }
 
 func TestRangesToSql(t *testing.T) {
-	// Test single range with Hi = 0 (IN clause)
-	ranges := []types.Range{{Low: 5, Hi: 0}}
-	sql, args := RangesToSql(ranges)
-	expectedSql := "IN (?)"
-	expectedArgs := []any{5}
-	if sql != expectedSql {
-		t.Errorf("Expected SQL '%s', got '%s'", expectedSql, sql)
+	for _, tc := range []struct {
+		name   string
+		ranges []types.Range
+		sql    string
+		args   []any
+	}{
+		{"empty", nil, "1=0", nil},
+		{"zero ID", []types.Range{{}}, "1=0", nil},
+		{"negative", []types.Range{{Low: -1}}, "1=0", nil},
+		{"empty intervals", []types.Range{{Low: 3, Hi: 3}, {Low: 5, Hi: 4}}, "1=0", nil},
+		{"partly invalid", []types.Range{{Low: 1}, {Low: 3, Hi: 2}}, "1=0", nil},
+		{"single ID", []types.Range{{Low: 5}}, "(m.seqid IN (?))", []any{5}},
+		{"interval", []types.Range{{Low: 5, Hi: 8}}, "(m.seqid BETWEEN ? AND ?)", []any{5, 7}},
+		{"delete from start", []types.Range{{Low: 0, Hi: 8}}, "(m.seqid BETWEEN ? AND ?)", []any{0, 7}},
+		{"mixed", []types.Range{{Low: 1, Hi: 3}, {Low: 5}, {Low: 8, Hi: 10}, {Low: 12}},
+			"(m.seqid BETWEEN ? AND ? OR m.seqid BETWEEN ? AND ? OR m.seqid IN (?,?))", []any{1, 2, 8, 9, 5, 12}},
+		{"wide interval", []types.Range{{Low: 1, Hi: 10001}, {Low: 20000}},
+			"(m.seqid BETWEEN ? AND ? OR m.seqid IN (?))", []any{1, 10000, 20000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sql, args := RangesToSql(tc.ranges, "m.seqid")
+			if sql != tc.sql || !reflect.DeepEqual(args, tc.args) {
+				t.Errorf("got %q %v, want %q %v", sql, args, tc.sql, tc.args)
+			}
+		})
 	}
-	if !reflect.DeepEqual(args, expectedArgs) {
-		t.Errorf("Expected args %v, got %v", expectedArgs, args)
-	}
+}
 
-	// Test single range with Hi > 0 (BETWEEN clause)
-	ranges = []types.Range{{Low: 5, Hi: 8}}
-	sql, args = RangesToSql(ranges)
-	expectedSql = "BETWEEN ? AND ?"
-	expectedArgs = []any{5, 7} // Hi-1 for BETWEEN
-	if sql != expectedSql {
-		t.Errorf("Expected SQL '%s', got '%s'", expectedSql, sql)
-	}
-	if !reflect.DeepEqual(args, expectedArgs) {
-		t.Errorf("Expected args %v, got %v", expectedArgs, args)
-	}
-
-	// Test multiple ranges (IN clause)
-	ranges = []types.Range{{Low: 1, Hi: 3}, {Low: 5, Hi: 0}, {Low: 8, Hi: 10}}
-	sql, args = RangesToSql(ranges)
-	expectedSql = "IN (?,?,?,?,?)"
-	expectedArgs = []any{1, 2, 5, 8, 9}
-	if sql != expectedSql {
-		t.Errorf("Expected SQL '%s', got '%s'", expectedSql, sql)
-	}
-	if !reflect.DeepEqual(args, expectedArgs) {
-		t.Errorf("Expected args %v, got %v", expectedArgs, args)
+func TestRangesToSqlFieldName(t *testing.T) {
+	sql, _ := RangesToSql([]types.Range{{Low: 1, Hi: 3}, {Low: 5}}, "other.id")
+	if want := "(other.id BETWEEN ? AND ? OR other.id IN (?))"; sql != want {
+		t.Errorf("got %q, want %q", sql, want)
 	}
 }
 

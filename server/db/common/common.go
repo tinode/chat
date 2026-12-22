@@ -73,26 +73,33 @@ func SelectLatestTime(t1, t2 time.Time) time.Time {
 	return t1
 }
 
-// RangesToSql converts a slice of ranges to SQL BETWEEN or IN() constraint and arguments.
-func RangesToSql(in []t.Range) (string, []any) {
-	if len(in) > 1 || in[0].Hi == 0 {
-		var args []any
-		for _, r := range in {
-			if r.Hi == 0 {
-				args = append(args, r.Low)
-			} else {
-				for i := r.Low; i < r.Hi; i++ {
-					args = append(args, i)
-				}
-			}
+// RangesToSql builds a predicate on fieldName. Empty or invalid ranges match nothing.
+// The caller must supply a trusted SQL identifier for fieldName.
+func RangesToSql(in []t.Range, fieldName string) (string, []any) {
+	var predicates []string
+	var args, ids []any
+	for _, r := range in {
+		// Deletion ranges may start at zero, but zero alone is not a message ID.
+		if r.Low < 0 || (r.Hi == 0 && r.Low == 0) || (r.Hi != 0 && r.Hi <= r.Low) {
+			return "1=0", nil
 		}
-
-		return "IN (?" + strings.Repeat(",?", len(args)-1) + ")", args
+		if r.Hi == 0 {
+			ids = append(ids, r.Low)
+			continue
+		}
+		// BETWEEN includes both endpoints. Tinode excludes the upper endpoint.
+		predicates = append(predicates, fieldName+" BETWEEN ? AND ?")
+		args = append(args, r.Low, r.Hi-1)
 	}
-
-	// Optimizing for a special case of single range low..hi.
-	// SQL's BETWEEN is inclusive-inclusive thus decrement Hi by 1.
-	return "BETWEEN ? AND ?", []any{in[0].Low, in[0].Hi - 1}
+	if len(ids) > 0 {
+		predicates = append(predicates, fieldName+" IN (?"+strings.Repeat(",?", len(ids)-1)+")")
+		args = append(args, ids...)
+	}
+	if len(predicates) == 0 {
+		return "1=0", nil
+	}
+	// Group the entire disjunction under the caller's topic and access filters.
+	return "(" + strings.Join(predicates, " OR ") + ")", args
 }
 
 // DisjunctionSql converts a slice of disjunctions to SQL HAVING clause and arguments.

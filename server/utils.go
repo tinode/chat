@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"path/filepath"
 	"reflect"
@@ -50,6 +51,29 @@ func rangeDeserialize(in []types.Range) []MsgRange {
 	}
 
 	return out
+}
+
+// validGetDataRanges bounds the total number of requested IDs, counting overlaps
+// separately. An omitted high bound denotes one ID.
+func validGetDataRanges(ranges []MsgRange) bool {
+	remaining := maxGetDataIDs
+	for _, r := range ranges {
+		if r.LowId <= 0 || r.LowId > math.MaxInt32 {
+			return false
+		}
+		width := 1
+		if r.HiId != 0 {
+			if r.HiId <= r.LowId || r.HiId-1 > math.MaxInt32 {
+				return false
+			}
+			width = r.HiId - r.LowId
+		}
+		if width > remaining {
+			return false
+		}
+		remaining -= width
+	}
+	return true
 }
 
 // Convert wire protocol ranges into database ranges.

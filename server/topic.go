@@ -2888,7 +2888,8 @@ func (t *Topic) replyGetData(sess *Session, asUid types.Uid, asChan bool, req *M
 	now := types.TimeNow()
 	toriginal := t.original(asUid)
 
-	if req != nil && (req.IfModifiedSince != nil || req.User != "" || req.Topic != "") {
+	if req != nil && (req.IfModifiedSince != nil || req.User != "" || req.Topic != "" ||
+		!validGetDataRanges(req.IdRanges)) {
 		sess.queueOut(ErrMalformedReply(msg, now))
 		return errors.New("invalid MsgGetOpts query")
 	}

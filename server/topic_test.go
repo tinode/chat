@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"sync"
@@ -3321,6 +3322,54 @@ func TestUnregisterSessionWithPendingCall(t *testing.T) {
 
 	if found != 3 {
 		t.Fatal("Expected only {data}, {info}, {ctrl} messages, but some are missing")
+	}
+}
+
+func TestReplyGetDataRanges(t *testing.T) {
+	prev := store.Messages
+	defer func() { store.Messages = prev }()
+	messages := mock_store.NewMockMessagesPersistenceInterface(gomock.NewController(t))
+	store.Messages = messages
+	uid := types.Uid(1)
+	topic := &Topic{
+		name: "grpTest", cat: types.TopicCatGrp,
+		perUser: map[types.Uid]perUserData{uid: {modeGiven: types.ModeRead, modeWant: types.ModeRead}},
+	}
+	for _, tc := range []struct {
+		name   string
+		ranges []MsgRange
+		valid  bool
+	}{
+		{"no ranges", nil, true},
+		{"zero ID", []MsgRange{{}}, false},
+		{"negative low", []MsgRange{{LowId: math.MinInt, HiId: math.MaxInt}}, false},
+		{"negative high", []MsgRange{{LowId: 1, HiId: math.MinInt}}, false},
+		{"empty and reversed", []MsgRange{{LowId: 4, HiId: 4}, {LowId: 7, HiId: 6}}, false},
+		{"mixed invalid", []MsgRange{{LowId: 2}, {LowId: 5, HiId: 5}}, false},
+		{"wide interval", []MsgRange{{LowId: 1, HiId: maxGetDataIDs + 2}}, false},
+		{"over budget", []MsgRange{{LowId: 1, HiId: maxGetDataIDs + 1}, {LowId: 2}}, false},
+		{"exact budget", []MsgRange{{LowId: 1, HiId: maxGetDataIDs}, {LowId: math.MaxInt32}}, true},
+		{"unordered", []MsgRange{{LowId: 8}, {LowId: 2, HiId: 5}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := test_makeSession(uid)
+			msg := &ClientComMessage{Original: topic.name, Id: "get", Timestamp: types.TimeNow()}
+			req := &MsgGetOpts{Limit: 1, IdRanges: tc.ranges}
+			want := http.StatusBadRequest
+			if tc.valid {
+				want = http.StatusNoContent
+				opts := &types.QueryOpt{Limit: 1, IdRanges: rangeSerialize(tc.ranges)}
+				messages.EXPECT().GetAll(topic.name, uid, opts).Return(nil, nil)
+			}
+			err := topic.replyGetData(s, uid, false, req, msg)
+			if (err == nil) != tc.valid || len(s.send) != 1 {
+				t.Fatalf("got error %v and %d responses", err, len(s.send))
+			}
+			got := (<-s.send).(*ServerComMessage).Ctrl
+			if got == nil || got.Code != want || got.Id != msg.Id {
+				t.Errorf("expected status %d for %q, got %+v", want, msg.Id, got)
+			}
+		})
 	}
 }
 
