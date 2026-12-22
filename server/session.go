@@ -1355,8 +1355,12 @@ func (s *Session) expandTopicName(msg *ClientComMessage) (string, *ServerComMess
 		routeTo = uid1.P2PName(uid2)
 	} else if tmp := types.ChnToGrp(msg.Original); tmp != "" {
 		routeTo = tmp
-	} else {
+	} else if _, ok := types.ParseTopicCat(msg.Original); ok {
 		routeTo = msg.Original
+	} else {
+		// Unrecognized topic name. Reject it here: downstream code assumes valid topic names.
+		logs.Warn.Println("s.etn: invalid topic name", s.sid)
+		return "", ErrMalformed(msg.Id, msg.Original, msg.Timestamp)
 	}
 
 	return routeTo, nil
