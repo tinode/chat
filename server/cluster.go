@@ -282,13 +282,16 @@ func (n *ClusterNode) reconnect() {
 			statsInc("LiveClusterNodes", 1)
 			logs.Info.Println("cluster: connected to", n.name)
 			// Send this node credentials to the new node.
-			var unused bool
-			n.call("Cluster.Ping",
-				&ClusterPing{
-					Node:        globals.cluster.thisNodeName,
-					Fingerprint: globals.cluster.fingerprint,
-				},
-				&unused)
+			// The cluster is nil if the server is shutting down.
+			if c := globals.cluster; c != nil {
+				var unused bool
+				n.call("Cluster.Ping",
+					&ClusterPing{
+						Node:        c.thisNodeName,
+						Fingerprint: c.fingerprint,
+					},
+					&unused)
+			}
 			return
 		} else if count == 0 {
 			reconnTicker = time.NewTicker(clusterDefaultReconnectTime)
@@ -394,7 +397,6 @@ func (n *ClusterNode) callAsync(proc string, req, resp any, done chan *rpc.Call)
 
 // proxyToMaster forwards request from topic proxy to topic master.
 func (n *ClusterNode) proxyToMaster(msg *ClusterReq) error {
-	msg.Node = globals.cluster.thisNodeName
 	var rejected bool
 	err := n.call("Cluster.TopicMaster", msg, &rejected)
 	if err == nil && rejected {
@@ -1140,11 +1142,8 @@ func (c *Cluster) shutdown() {
 	if globals.cluster == nil {
 		return
 	}
-	for _, n := range c.nodes {
-		close(n.rpcDone)
-		close(n.p2mSender)
-	}
-
+	// The rpcDone and p2mSender channels of the nodes are not closed: requests may still
+	// be queued and RPC calls may be in flight while the rest of the server is shutting down.
 	globals.cluster.proxyEventQueue.Stop()
 	globals.cluster = nil
 

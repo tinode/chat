@@ -533,6 +533,33 @@ func TestRehashUnloadsProxiesWithoutMaster(t *testing.T) {
 	<-done
 }
 
+func TestClusterTrafficAfterShutdown(t *testing.T) {
+	oldCluster := globals.cluster
+	t.Cleanup(func() { globals.cluster = oldCluster })
+
+	node := &ClusterNode{name: "two", done: make(chan bool, 1),
+		rpcDone: make(chan *rpc.Call, 1), p2mSender: make(chan *ClusterReq, 4)}
+	globals.cluster = &Cluster{thisNodeName: "one", nodes: map[string]*ClusterNode{"two": node},
+		proxyEventQueue: concurrency.NewGoRoutinePool(1)}
+	req := &ClusterReq{Node: "one", ReqType: ProxyReqLeave, RcptTo: "grpTest"}
+	node.p2mSender <- req
+	globals.cluster.shutdown()
+
+	// A sender which got hold of the node before the shutdown.
+	if err := node.proxyToMasterAsync(req); err != nil {
+		t.Fatal(err)
+	}
+	// An RPC reply which arrives late.
+	node.rpcDone <- &rpc.Call{}
+
+	// Queued requests are processed without the cluster: {nil} stops the loop.
+	node.p2mSender <- nil
+	node.p2mSenderLoop()
+	if len(node.p2mSender) != 0 {
+		t.Fatal("requests were not processed")
+	}
+}
+
 func TestReplyDelTopic(t *testing.T) {
 	first, second, stranger := types.Uid(1), types.Uid(2), types.Uid(3)
 	name := first.P2PName(second)
