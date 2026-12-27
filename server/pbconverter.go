@@ -456,8 +456,9 @@ func pbCliDeserialize(pkt *pbx.ClientMsg) *ClientComMessage {
 			Id:    set.GetId(),
 			Topic: set.GetTopic(),
 		}
-		if sq := set.GetQuery(); sq != nil {
-			msg.Set.MsgSetQuery = *pbSetQueryDeserialize(sq)
+		// Nil if the query has nothing to set: the request is then rejected as malformed.
+		if sq := pbSetQueryDeserialize(set.GetQuery()); sq != nil {
+			msg.Set.MsgSetQuery = *sq
 		}
 	} else if del := pkt.GetDel(); del != nil {
 		msg.Del = &MsgClientDel{
