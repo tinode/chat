@@ -48,7 +48,8 @@ const (
 	ProxyReqBroadcast              // {pub}, {note}
 	ProxyReqBgSession
 	ProxyReqMeUserAgent
-	ProxyReqCall // Used in video call proxy sessions for routing call events.
+	ProxyReqCall     // Used in video call proxy sessions for routing call events.
+	ProxyReqDelTopic // Delete an offline P2P topic without a local proxy.
 )
 
 type clusterNodeConfig struct {
@@ -116,6 +117,9 @@ func (n *ClusterNode) p2mSenderLoop() {
 
 		if err := n.proxyToMaster(req); err != nil {
 			logs.Warn.Println("p2mSenderLoop: call failed", n.name, err)
+			if req.ReqType == ProxyReqDelTopic {
+				globals.sessionStore.Get(req.Sess.Sid).queueOut(ErrClusterUnreachableReply(req.CliMsg, types.TimeNow()))
+			}
 		}
 	}
 }
@@ -472,6 +476,28 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 	node := c.nodes[msg.Node]
 	if node == nil {
 		logs.Warn.Println("cluster TopicMaster: request from an unknown node", msg.Node)
+		*rejected = true
+		return nil
+	}
+
+	if msg.ReqType == ProxyReqDelTopic {
+		// There is no proxy topic to own a multiplexing session. Return the
+		// single control reply directly to the originating session.
+		cat, _ := types.ParseTopicCat(msg.RcptTo)
+		if cat != types.TopicCatP2P || msg.Signature != c.ring.Signature() || c.isRemoteTopic(msg.RcptTo) ||
+			msg.Sess == nil || msg.CliMsg == nil || msg.CliMsg.Del == nil ||
+			msg.CliMsg.MetaWhat != constMsgDelTopic || msg.CliMsg.RcptTo != msg.RcptTo {
+			*rejected = true
+			return nil
+		}
+		sess := &Session{proto: PROXY, proxyReq: msg.ReqType, clnode: node, sid: msg.Sess.Sid, uid: msg.Sess.Uid}
+		msg.CliMsg.sess = sess
+		msg.CliMsg.init = true
+		select {
+		case globals.hub.unreg <- &topicUnreg{rcptTo: msg.RcptTo, pkt: msg.CliMsg, sess: sess, del: true}:
+		default:
+			sess.queueOut(ErrServiceUnavailableReply(msg.CliMsg, types.TimeNow()))
+		}
 		return nil
 	}
 
@@ -623,6 +649,10 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 
 // TopicProxy is a gRPC endpoint at topic proxy which receives topic master responses.
 func (Cluster) TopicProxy(msg *ClusterResp, unused *bool) error {
+	if msg.OrigReqType == ProxyReqDelTopic {
+		globals.sessionStore.Get(msg.OrigSid).queueOut(msg.SrvMsg)
+		return nil
+	}
 	// This cluster member received a response from the topic master to be forwarded to the topic.
 	// Find appropriate topic, send the message to it.
 	if t := globals.hub.topicGet(msg.RcptTo); t != nil {

@@ -490,6 +490,21 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 			}
 		} else {
 			// Case 1.2: topic is offline.
+			tcat := topicCat(topic)
+			if tcat == types.TopicCatP2P && globals.cluster.isRemoteTopic(topic) {
+				// Even without a local proxy, serialize deletes at the master. Otherwise
+				// two hubs can both see two subscriptions and each remove just one.
+				if sess.isProxy() {
+					// Ownership changed while the request was in flight.
+					sess.queueOut(ErrClusterUnreachableReply(msg, now))
+					return nil
+				}
+				if err := globals.cluster.routeToTopicMaster(ProxyReqDelTopic, msg, topic, sess); err != nil {
+					sess.queueOut(ErrClusterUnreachableReply(msg, now))
+					return err
+				}
+				return nil
+			}
 
 			// Is user a channel subscriber? Use chnABC instead of grpABC and get only this user's subscription.
 			var opts *types.QueryOpt
@@ -506,7 +521,6 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 				return err
 			}
 
-			tcat := topicCat(topic)
 			if len(subs) == 0 {
 				if tcat == types.TopicCatP2P {
 					// No subscribers: delete.
@@ -536,8 +550,9 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 				// Case 1.2.2.1 Not the owner, but possibly last subscription in a P2P topic.
 
 				if tcat == types.TopicCatP2P && len(subs) < 2 {
-					// This is a P2P topic and fewer than 2 subscriptions, delete the entire topic
-					if err := store.Topics.Delete(topic, false, msg.Del.Hard); err != nil {
+					// As for a live P2P topic, the last subscriber must remove the topic.
+					// A soft-deleted topic would prevent the pair from starting a new one.
+					if err := store.Topics.Delete(topic, false, true); err != nil {
 						sess.queueOut(ErrUnknownReply(msg, now))
 						return err
 					}

@@ -319,6 +319,21 @@ func (s *Session) queueOut(msg *ServerComMessage) bool {
 		return true
 	}
 
+	if s.proxyReq == ProxyReqDelTopic {
+		// No multiplexing session exists for this one-off request.
+		c := globals.cluster
+		if c == nil || c.proxyEventQueue == nil {
+			return false
+		}
+		c.proxyEventQueue.Schedule(func() {
+			resp := &ClusterResp{OrigReqType: s.proxyReq, OrigSid: s.sid, SrvMsg: msg}
+			if err := s.clnode.masterToProxyAsync(resp); err != nil {
+				logs.Warn.Println("cluster: failed to return topic deletion reply", s.sid, err)
+			}
+		})
+		return true
+	}
+
 	if s.multi != nil {
 		// In case of a cluster we need to pass a copy of the actual session.
 		msg.sess = s

@@ -1,11 +1,15 @@
 package main
 
 import (
+	"net"
+	"net/rpc"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/tinode/chat/server/concurrency"
+	"github.com/tinode/chat/server/ringhash"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/mock_store"
 	"github.com/tinode/chat/server/store/types"
@@ -227,6 +231,116 @@ func TestTopicUnregRequestedByTopic(t *testing.T) {
 	}
 	if sd := <-topic.exit; sd.reason != StopDeleted || sd.skipSid != "sid" {
 		t.Fatal("incorrect shutdown request", sd)
+	}
+}
+
+func TestOfflineP2PDeletion(t *testing.T) {
+	first, second := types.Uid(1), types.Uid(2)
+	name := first.P2PName(second)
+	ctrl := gomock.NewController(t)
+	topics := mock_store.NewMockTopicsPersistenceInterface(ctrl)
+	subs := mock_store.NewMockSubsPersistenceInterface(ctrl)
+	oldTopics, oldSubs, oldHub := store.Topics, store.Subs, globals.hub
+	t.Cleanup(func() { store.Topics, store.Subs, globals.hub = oldTopics, oldSubs, oldHub })
+	store.Topics, store.Subs = topics, subs
+	globals.hub = &Hub{topics: &sync.Map{}, routeSrv: make(chan *ServerComMessage, 4)}
+
+	both := []types.Subscription{{User: first.String()}, {User: second.String()}}
+	gomock.InOrder(
+		topics.EXPECT().GetSubs(name, nil).Return(both, nil),
+		subs.EXPECT().Delete(name, first).Return(nil),
+		topics.EXPECT().GetSubs(name, nil).Return(both[1:], nil),
+		topics.EXPECT().GetSubs(name, nil).Return(both[1:], nil),
+		topics.EXPECT().Delete(name, false, true).Return(nil),
+	)
+	remove := func(uid, peer types.Uid, want int) {
+		t.Helper()
+		sess := unregTestSession(uid.String())
+		msg := unregTestRequest(sess, peer.UserId(), uid)
+		msg.RcptTo = name
+		if err := globals.hub.topicUnreg(sess, name, msg, nil, StopDeleted); err != nil {
+			t.Fatal(err)
+		}
+		if code := unregTestReply(t, sess).Ctrl.Code; code != want {
+			t.Fatalf("delete by %v returned %d, want %d", uid, code, want)
+		}
+	}
+	remove(first, second, 200)
+	remove(first, second, 304) // A retry must leave the other user's history intact.
+	remove(second, first, 200) // The default hard=false must still remove the topic.
+}
+
+func TestOfflineP2PDeleteRoutesToMaster(t *testing.T) {
+	oldHub, oldCluster, oldSessions := globals.hub, globals.cluster, globals.sessionStore
+	t.Cleanup(func() { globals.hub, globals.cluster, globals.sessionStore = oldHub, oldCluster, oldSessions })
+	first, second := types.Uid(1), types.Uid(2)
+	name := first.P2PName(second)
+	sess := unregTestSession("remote")
+	globals.sessionStore = &SessionStore{sessCache: map[string]*Session{sess.sid: sess}}
+	ring := ringhash.New(clusterHashReplicas, nil)
+	ring.Add("one", "two")
+	master, remote := "one", "two"
+	if ring.Get(name) == remote {
+		master, remote = remote, master
+	}
+	outbound := &ClusterNode{p2mSender: make(chan *ClusterReq, 1)}
+	globals.cluster = &Cluster{ring: ring, thisNodeName: remote, nodes: map[string]*ClusterNode{master: outbound}}
+	globals.hub = &Hub{topics: &sync.Map{}, unreg: make(chan *topicUnreg, 1), routeSrv: make(chan *ServerComMessage, 1)}
+	sess.del(unregTestRequest(sess, second.UserId(), first))
+	if len(globals.hub.unreg) != 1 {
+		t.Fatal("delete did not reach the local hub")
+	}
+	del := <-globals.hub.unreg
+	if err := globals.hub.topicUnreg(sess, del.rcptTo, del.pkt, nil, StopDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if len(outbound.p2mSender) != 1 || len(sess.send) != 0 {
+		t.Fatal("expected forwarding without a local reply")
+	}
+
+	// Deliver the request to the owning hub. Use an in-memory RPC connection
+	// to check that the reply reaches the session without a proxy topic.
+	client, server := net.Pipe()
+	node := &ClusterNode{endpoint: rpc.NewClient(client), connected: true, rpcDone: make(chan *rpc.Call, 1)}
+	defer node.endpoint.Close()
+	globals.cluster = &Cluster{ring: ring, thisNodeName: master, nodes: map[string]*ClusterNode{remote: node},
+		proxyEventQueue: concurrency.NewGoRoutinePool(1)}
+	defer globals.cluster.proxyEventQueue.Stop()
+	rpcServer := rpc.NewServer()
+	if err := rpcServer.Register(globals.cluster); err != nil {
+		t.Fatal(err)
+	}
+	go rpcServer.ServeConn(server)
+	var rejected bool
+	if err := node.endpoint.Call("Cluster.TopicMaster", <-outbound.p2mSender, &rejected); err != nil || rejected {
+		t.Fatalf("master rejected deletion: %v", err)
+	}
+	if len(globals.hub.unreg) != 1 || len(globals.sessionStore.sessCache) != 1 {
+		t.Fatal("expected a hub request without a persistent multiplexing session")
+	}
+	req := <-globals.hub.unreg
+	if !req.del || req.rcptTo != name || req.pkt.AsUser != first.UserId() || !req.pkt.init {
+		t.Fatal("incorrect deletion request")
+	}
+	oldTopics := store.Topics
+	t.Cleanup(func() { store.Topics = oldTopics })
+	topics := mock_store.NewMockTopicsPersistenceInterface(gomock.NewController(t))
+	store.Topics = topics
+	topics.EXPECT().GetSubs(name, nil).Return([]types.Subscription{{User: first.String()}}, nil)
+	topics.EXPECT().Delete(name, false, true).Return(nil)
+	if err := globals.hub.topicUnreg(req.sess, req.rcptTo, req.pkt, nil, StopDeleted); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case call := <-node.rpcDone:
+		if call.Error != nil {
+			t.Fatal(call.Error)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the reply")
+	}
+	if reply := unregTestReply(t, sess); reply.Ctrl.Code != 200 || reply.Ctrl.Topic != second.UserId() {
+		t.Fatal("incorrect reply", reply)
 	}
 }
 
