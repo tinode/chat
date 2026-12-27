@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -1434,6 +1435,37 @@ func TestHandleBroadcastPresNewSub(t *testing.T) {
 
 func TestHandleBroadcastPresUnknownSub(t *testing.T) {
 	NoChangeInStatusTest(t, NoSub, "on+rem").tearDown()
+}
+
+func TestFndPublicDoesNotModifySharedMap(t *testing.T) {
+	topic := &Topic{cat: types.TopicCatFnd}
+	s1, s2 := &Session{sid: "s1"}, &Session{sid: "s2"}
+	topic.fndSetPublic(s1, "one")
+
+	// The value which a {meta} response would hold on to.
+	shared := topic.public.(map[string]any)
+	expected := map[string]any{"s1": "one"}
+	check := func(op string) {
+		t.Helper()
+		if !reflect.DeepEqual(shared, expected) {
+			t.Fatalf("%s modified the shared map: %v", op, shared)
+		}
+	}
+
+	topic.fndSetPublic(s2, "two")
+	check("adding a value")
+	topic.fndSetPublic(s1, "changed")
+	check("replacing a value")
+	if !topic.fndSetPublic(s1, nil) {
+		t.Error("removal of an existing value was not reported")
+	}
+	check("removing a value")
+	topic.fndRemovePublic(s2)
+	check("removing a session")
+
+	if topic.fndGetPublic(s1) != "" || topic.fndGetPublic(s2) != "" {
+		t.Error("values were not removed", topic.public)
+	}
 }
 
 func TestReplyGetDescInvalidOpts(t *testing.T) {

@@ -3258,7 +3258,7 @@ func (t *Topic) replySetAux(sess *Session, asUid types.Uid, msg *ClientComMessag
 		return errors.New("aux update by non-admin")
 	}
 
-	if aux, changed := mergeMaps(copyMap(t.aux), msg.Set.Aux); changed {
+	if aux, changed := mergeMaps(t.aux, msg.Set.Aux); changed {
 		err := store.Topics.Update(t.name, map[string]any{"Aux": aux, "UpdatedAt": now})
 		if err == nil {
 			t.aux = aux
@@ -4044,9 +4044,8 @@ func (t *Topic) fndSetPublic(sess *Session, public any) bool {
 			panic("Invalid Fnd.Public type")
 		}
 	}
-	if pubmap == nil {
-		pubmap = make(map[string]any)
-	}
+	// The map may be referenced by a response which is being serialized: update a copy.
+	pubmap = copyMap(pubmap)
 
 	if public != nil {
 		pubmap[sess.sid] = public
@@ -4068,11 +4067,7 @@ func (t *Topic) fndRemovePublic(sess *Session) {
 	}
 	// FIXME: case of a multiplexing session won't work correctly.
 	// Maybe handle it at the proxy topic.
-	if pubmap, ok := t.public.(map[string]any); ok {
-		delete(pubmap, sess.sid)
-		return
-	}
-	panic("Invalid Fnd.Public type")
+	t.fndSetPublic(sess, nil)
 }
 
 func (t *Topic) accessFor(authLvl auth.Level) types.AccessMode {

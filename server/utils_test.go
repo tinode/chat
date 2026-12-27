@@ -409,6 +409,25 @@ func TestMergeMaps(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeMapsDoesNotModifyInput(t *testing.T) {
+	original := func() map[string]any {
+		return map[string]any{"a": 1, "b": map[string]any{"c": map[string]any{"x": 1, "y": 2}}}
+	}
+	dst := original()
+	got, _ := mergeMaps(dst, map[string]any{
+		"a": nullValue,
+		"b": map[string]any{"c": map[string]any{"x": nullValue, "z": 3}},
+	})
+	if !reflect.DeepEqual(dst, original()) {
+		t.Errorf("mergeMaps modified its input: %v", dst)
+	}
+	expected := map[string]any{"b": map[string]any{"c": map[string]any{"y": 2, "z": 3}}}
+	if !reflect.DeepEqual(got, expected) {
+		t.Errorf("mergeMaps: expected %v, got %v", expected, got)
+	}
+}
+
 func TestMergeInterfaces(t *testing.T) {
 	cases := []struct {
 		dst      any

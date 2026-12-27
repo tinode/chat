@@ -860,7 +860,8 @@ func mergeInterfaces(dst, src any) (any, bool) {
 	return dst, changed
 }
 
-// Deep copy maps.
+// mergeMaps returns dst updated with values from src. Neither dst nor the maps nested in it are
+// modified: they may be referenced by responses which sessions are serializing concurrently.
 func mergeMaps(dst, src map[string]any) (map[string]any, bool) {
 	var changed bool
 
@@ -868,9 +869,7 @@ func mergeMaps(dst, src map[string]any) (map[string]any, bool) {
 		return dst, changed
 	}
 
-	if dst == nil {
-		dst = make(map[string]any)
-	}
+	dst = copyMap(dst)
 
 	for key, val := range src {
 		xval := reflect.ValueOf(val)
