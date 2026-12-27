@@ -91,8 +91,9 @@ type Hub struct {
 	// Channel for suspending/resuming users, buffered 128.
 	userStatus chan *userStatusReq
 
-	// Cluster request to rehash topics, unbuffered
-	rehash chan bool
+	// Cluster request to rehash topics, unbuffered. The value is the name of the
+	// restarted node or a blank string if the ring hash has changed.
+	rehash chan string
 
 	// Request to shutdown, unbuffered
 	shutdown chan chan<- bool
@@ -126,7 +127,7 @@ func newHub() *Hub {
 		routeSrv:   make(chan *ServerComMessage, 4096),
 		join:       make(chan *ClientComMessage, 256),
 		unreg:      make(chan *topicUnreg, 256),
-		rehash:     make(chan bool),
+		rehash:     make(chan string),
 		meta:       make(chan *ClientComMessage, 128),
 		userStatus: make(chan *userStatusReq, 128),
 		shutdown:   make(chan chan<- bool),
@@ -217,6 +218,10 @@ func (h *Hub) run() {
 				go topicInit(t, join, h)
 			} else {
 				// Topic found.
+				if join.sess == nil {
+					// Internal request to load a topic which is already loaded.
+					continue
+				}
 				if t.isInactive() {
 					// Topic is either not ready or being deleted.
 					if join.sess.inflightReqs != nil {
@@ -311,25 +316,29 @@ func (h *Hub) run() {
 				go h.stopTopicsForUser(unreg.forUser, reason, unreg.done)
 			}
 
-		case <-h.rehash:
-			// Cluster rehashing. Some previously local topics became remote,
+		case restarted := <-h.rehash:
+			// Cluster rehashing or restart of a node. Some previously local topics became remote,
 			// and the other way round.
 			// Such topics must be shut down at this node.
 			h.topics.Range(func(_, t any) bool {
 				topic := t.(*Topic)
-				// Handle two cases:
+				// Handle three cases:
 				// 1. Master topic has moved out to another node.
 				// 2. Proxy topic is running on a new master node
 				//    (i.e. the master topic has moved to this node).
-				if topic.isProxy != globals.cluster.isRemoteTopic(topic.name) {
+				// 3. Proxy topic has lost its master: it moved between remote nodes or its
+				//    node restarted. The new master does not know about the attached sessions.
+				if topic.isProxy != globals.cluster.isRemoteTopic(topic.name) ||
+					(topic.isProxy && (topic.masterNode == restarted ||
+						topic.masterNode != globals.cluster.ring.Get(topic.name))) {
 					h.topicUnreg(nil, topic.name, nil, nil, StopRehashing)
 				}
 				return true
 			})
 
-			// Check if 'sys' topic has migrated to this node.
-			if h.topicGet("sys") == nil && !globals.cluster.isRemoteTopic("sys") {
-				// Yes, 'sys' has migrated here. Initialize it.
+			// 'sys' is loaded at every node, either as a master or as a proxy.
+			if h.topicGet("sys") == nil {
+				// It was just shut down. Initialize it again.
 				// The h.join is unbuffered. We must call from another goroutine. Otherwise deadlock.
 				go func() {
 					h.join <- &ClientComMessage{RcptTo: "sys", Original: "sys"}

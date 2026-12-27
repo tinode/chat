@@ -116,15 +116,19 @@ func (t *Topic) runProxy(hub *Hub) {
 			t.proxyMasterResponse(msg, killTimer)
 
 		case sd := <-t.exit:
-			// Tell sessions to remove the topic
-			for s := range t.sessions {
-				s.detachSession(t.name)
-			}
-			t.rejectPending()
-
+			// Must be queued before the sessions learn that they have to subscribe again.
 			if err := globals.cluster.topicProxyGone(t.name); err != nil {
 				logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
 			}
+
+			// Tell sessions to remove the topic
+			for s, pssd := range t.sessions {
+				s.detachSession(t.name)
+				if sd.reason == StopRehashing {
+					s.presTermDirect([]string{topicNameForUser(t.name, pssd.uid, pssd.isChanSub)})
+				}
+			}
+			t.rejectPending()
 
 			// Report completion back to sender, if 'done' is not nil.
 			if sd.done != nil {

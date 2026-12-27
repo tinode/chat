@@ -747,7 +747,8 @@ func (c *Cluster) Ping(ping *ClusterPing, unused *bool) error {
 	} else if node.fingerprint != ping.Fingerprint {
 		// Remote node restarted.
 		node.fingerprint = ping.Fingerprint
-		c.invalidateProxySubs(ping.Node)
+		// Unload proxies of the topics mastered at the restarted node.
+		globals.hub.rehash <- ping.Node
 		c.gcProxySessionsForNode(ping.Node)
 	}
 
@@ -1180,41 +1181,6 @@ func (c *Cluster) rehash(nodes []string) []string {
 	c.ring = ring
 
 	return ringKeys
-}
-
-// invalidateProxySubs iterates over sessions proxied on this node and for each session
-// sends "{pres term}" informing that the topic subscription (attachment) was lost:
-// - Called immediately after Cluster.rehash() for all relocated topics (forNode == "").
-// - Called for topics hosted at a specific node when a node restart is detected.
-// TODO: consider resubscribing to topics instead of forcing sessions to resubscribe.
-func (c *Cluster) invalidateProxySubs(forNode string) {
-	sessions := make(map[*Session][]string)
-	globals.hub.topics.Range(func(_, v any) bool {
-		topic := v.(*Topic)
-		if !topic.isProxy {
-			// Topic isn't a proxy.
-			return true
-		}
-		if forNode == "" {
-			if topic.masterNode == c.ring.Get(topic.name) {
-				// The topic hasn't moved. Continue.
-				return true
-			}
-		} else if topic.masterNode != forNode {
-			// The topic is hosted at a different node than the restarted node.
-			return true
-		}
-
-		for s, psd := range topic.sessions {
-			// FIXME: 'me' topic must be the last one in the list for each topic.
-			sessions[s] = append(sessions[s], topicNameForUser(topic.name, psd.uid, psd.isChanSub))
-		}
-		return true
-	})
-
-	for s, topicsToTerminate := range sessions {
-		s.presTermDirect(topicsToTerminate)
-	}
 }
 
 // gcProxySessions terminates orphaned proxy sessions at a master node for all lost nodes (allNodes minus activeNodes).

@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"net/rpc"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -437,6 +438,99 @@ func TestLeaveUnloadedTopicFromProxy(t *testing.T) {
 	if len(topic.unreg) != 1 || <-topic.unreg != req.pkt {
 		t.Fatal("request was not passed to the topic")
 	}
+}
+
+func TestRehashUnloadsProxiesWithoutMaster(t *testing.T) {
+	oldHub, oldCluster := globals.hub, globals.cluster
+	t.Cleanup(func() { globals.hub, globals.cluster = oldHub, oldCluster })
+
+	ring := ringhash.New(clusterHashReplicas, nil)
+	ring.Add("one", "two", "three")
+	nodes := map[string]*ClusterNode{
+		"two":   {name: "two", p2mSender: make(chan *ClusterReq, 4)},
+		"three": {name: "three", p2mSender: make(chan *ClusterReq, 4)},
+	}
+	globals.cluster = &Cluster{ring: ring, thisNodeName: "one", nodes: nodes}
+	nameAt := func(node string, skip int) string {
+		for i := 0; ; i++ {
+			if name := "grp" + strconv.Itoa(i); ring.Get(name) == node {
+				if skip == 0 {
+					return name
+				}
+				skip--
+			}
+		}
+	}
+	// A remote node which does not master 'sys', to keep 'sys' out of the way.
+	restarted, other := "two", "three"
+	if ring.Get("sys") == restarted {
+		restarted, other = other, restarted
+	}
+
+	h := &Hub{topics: &sync.Map{}, join: make(chan *ClientComMessage), rehash: make(chan string),
+		unreg: make(chan *topicUnreg), shutdown: make(chan chan<- bool)}
+	globals.hub = h
+	// 'sys' has no goroutine: it's already done as far as the hub shutdown is concerned.
+	sysDone := make(chan struct{})
+	close(sysDone)
+	h.topics.Store("sys", &Topic{name: "sys", isProxy: ring.Get("sys") != "one",
+		masterNode: ring.Get("sys"), exit: make(chan *shutDown, 1), done: sysDone})
+
+	uid := types.Uid(1)
+	proxy := func(name, masterNode string) (*Topic, *Session) {
+		sess := unregTestSession(name)
+		topic := &Topic{name: name, xoriginal: name, cat: types.TopicCatGrp, isProxy: true, masterNode: masterNode,
+			sessions: map[*Session]perSessionData{sess: {uid: uid}},
+			exit:     make(chan *shutDown, 1), done: make(chan struct{})}
+		h.topics.Store(name, topic)
+		go topic.runProxy(h)
+		return topic, sess
+	}
+	// Moved from one remote node to another.
+	moved, movedSess := proxy(nameAt(other, 0), restarted)
+	// The master node restarts.
+	lost, lostSess := proxy(nameAt(restarted, 0), restarted)
+	kept, keptSess := proxy(nameAt(other, 1), other)
+
+	go h.run()
+
+	check := func(topic *Topic, sess *Session, master string) {
+		t.Helper()
+		select {
+		case <-topic.done:
+		case <-time.After(time.Second):
+			t.Fatal("proxy topic was not unloaded", topic.name)
+		}
+		if msg := unregTestReply(t, sess); msg.Pres == nil || msg.Pres.What != "term" || msg.Pres.Src != topic.name {
+			t.Fatal("session is not told to subscribe again", topic.name)
+		}
+		if len(sess.detach) != 1 || <-sess.detach != topic.name {
+			t.Fatal("session is still attached", topic.name)
+		}
+		if req := <-nodes[master].p2mSender; !req.Gone || req.RcptTo != topic.name {
+			t.Fatal("master is not told that the proxy is gone", topic.name)
+		}
+	}
+
+	h.rehash <- ""
+	check(moved, movedSess, other)
+	if h.topicGet(lost.name) != lost || h.topicGet(kept.name) != kept {
+		t.Fatal("proxy of a topic which did not move was unloaded")
+	}
+
+	h.rehash <- restarted
+	check(lost, lostSess, restarted)
+	if h.topicGet(kept.name) != kept || len(keptSess.send) != 0 {
+		t.Fatal("proxy of another node's topic was unloaded")
+	}
+
+	// An internal request to load an already loaded topic must be ignored.
+	h.join <- &ClientComMessage{RcptTo: "sys", Original: "sys"}
+	h.rehash <- ""
+
+	done := make(chan bool)
+	h.shutdown <- done
+	<-done
 }
 
 func TestReplyDelTopic(t *testing.T) {
