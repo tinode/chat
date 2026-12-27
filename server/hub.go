@@ -42,6 +42,8 @@ type topicUnreg struct {
 	forUser types.Uid
 	// Unregister then delete the topic.
 	del bool
+	// The topic asking to be deleted. Nil if the request did not come from the topic itself.
+	topic *Topic
 	// Channel for reporting operation completion when deleting topics for a user.
 	done chan<- bool
 }
@@ -301,7 +303,7 @@ func (h *Hub) run() {
 			}
 			if unreg.forUser.IsZero() {
 				// The topic is being garbage collected or deleted.
-				if err := h.topicUnreg(unreg.sess, unreg.rcptTo, unreg.pkt, reason); err != nil {
+				if err := h.topicUnreg(unreg.sess, unreg.rcptTo, unreg.pkt, unreg.topic, reason); err != nil {
 					logs.Err.Println("hub.topicUnreg failed:", err)
 				}
 			} else {
@@ -320,7 +322,7 @@ func (h *Hub) run() {
 				// 2. Proxy topic is running on a new master node
 				//    (i.e. the master topic has moved to this node).
 				if topic.isProxy != globals.cluster.isRemoteTopic(topic.name) {
-					h.topicUnreg(nil, topic.name, nil, StopRehashing)
+					h.topicUnreg(nil, topic.name, nil, nil, StopRehashing)
 				}
 				return true
 			})
@@ -387,7 +389,7 @@ func (h *Hub) topicsStateForUser(uid types.Uid, suspended bool) {
 // Cases:
 // 1. Topic being deleted
 // 1.1 Topic is online
-// 1.1.1 If the requester is the owner or if it's the last sub in a p2p topic (p2p may be sent internally when the last user unsubscribes):
+// 1.1.1 If the requester is the group owner or the topic itself has asked to be deleted:
 // 1.1.1.1 Tell topic to stop accepting requests.
 // 1.1.1.2 Hub deletes the topic from database
 // 1.1.1.3 Hub unregisters the topic
@@ -395,8 +397,10 @@ func (h *Hub) topicsStateForUser(uid types.Uid, suspended bool) {
 // 1.1.1.5 Hub forwards request to topic
 // 1.1.1.6 Topic evicts all sessions
 // 1.1.1.7 Topic exits the run() loop
-// 1.1.2 If the requester is not the owner
+// 1.1.2 If the requester is not the owner or it's a p2p topic
 // 1.1.2.1 Send it to topic to be treated like {leave unsub=true}
+// 1.1.2.2 If the requester is the last sub in a p2p topic, the topic asks the hub to delete it (1.1.1).
+// The topic does the same, without a request, when the last user unsubscribes.
 //
 // 1.2 Topic is offline
 // 1.2.1 If requester is the owner
@@ -408,7 +412,9 @@ func (h *Hub) topicsStateForUser(uid types.Uid, suspended bool) {
 
 // 2. Topic is just being unregistered (topic is going offline)
 // 2.1 Unregister it with no further action
-func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, reason int) error {
+//
+// `origin` is the topic which has sent the request, nil if the request came from elsewhere.
+func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, origin *Topic, reason int) error {
 	now := types.TimeNow()
 
 	// TODO: when channel is deleted unsubscribe all devices from channel's FCM topic.
@@ -418,16 +424,32 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, rea
 		if msg != nil {
 			asUid = types.ParseUserId(msg.AsUser)
 		}
+		t := h.topicGet(topic)
+		if origin != nil && origin != t {
+			// The topic which asked to be deleted is no longer registered.
+			if msg == nil {
+				return nil
+			}
+			// Handle the client's request as a new one.
+			origin = nil
+		}
+
 		// Case 1 (unregister and delete)
-		if t := h.topicGet(topic); t != nil {
+		if t != nil {
 			// Case 1.1: topic is online
-			if (!asUid.IsZero() && t.owner == asUid) || (t.cat == types.TopicCatP2P && t.subsCount() < 2) {
-				// Case 1.1.1: requester is the owner or last sub in a p2p topic
+			// Take category from the name: t.cat is not safe to read while the topic is loading.
+			cat := types.GetTopicCat(topic)
+			if origin == nil && t.isInactive() {
+				// The topic is still loading or is already being deleted.
+				sess.queueOut(ErrLockedReply(msg, now))
+			} else if origin != nil || (!t.isProxy && cat != types.TopicCatP2P && !asUid.IsZero() &&
+				types.Uid(t.deletionOwner.Load()) == asUid) {
+				// Case 1.1.1: requester is the owner or the topic has asked to be deleted
 				t.markPaused(true)
 				hard := true
 				if msg != nil && msg.Del != nil {
 					// Soft-deleting does not make sense for p2p topics.
-					hard = msg.Del.Hard || t.cat == types.TopicCatP2P
+					hard = msg.Del.Hard || cat == types.TopicCatP2P
 				}
 				if err := store.Topics.Delete(topic, t.isChan, hard); err != nil {
 					t.markPaused(false)
@@ -436,8 +458,10 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, rea
 					}
 					return err
 				}
+				var sid string
 				if sess != nil {
 					sess.queueOut(NoErrReply(msg, now))
+					sid = sess.sid
 				}
 
 				if t.isChan {
@@ -447,13 +471,20 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, rea
 
 				h.topicDel(topic, t)
 				t.markDeleted()
-				t.exit <- &shutDown{reason: StopDeleted}
+				t.exit <- &shutDown{reason: StopDeleted, skipSid: sid}
 				statsInc("LiveTopics", -1)
 			} else {
-				// Case 1.1.2: requester is NOT the owner or not empty P2P.
+				// Case 1.1.2: requester is NOT the owner, it's a P2P topic, or the topic is a proxy
+				// of a remote one: the (master) topic decides.
 				msg.MetaWhat = constMsgDelTopic
 				msg.sess = sess
-				t.meta <- msg
+				// Don't block: the topic may itself be blocked on sending to h.unreg.
+				select {
+				case t.meta <- msg:
+				default:
+					sess.queueOut(ErrServiceUnavailableReply(msg, now))
+					logs.Err.Println("hub.topicUnreg: topic's meta queue is full", topic, sess.sid)
+				}
 			}
 		} else {
 			// Case 1.2: topic is offline.

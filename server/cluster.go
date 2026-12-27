@@ -576,6 +576,15 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 				logs.Warn.Println("cluster: meta req failed - topic.meta queue full, topic ", msg.CliMsg.RcptTo,
 					"; orig sid ", sess.sid)
 			}
+		} else if msg.CliMsg.Del != nil && msg.CliMsg.MetaWhat == constMsgDelTopic {
+			// The master topic is not loaded: the hub handles the deletion of an offline topic.
+			select {
+			case globals.hub.unreg <- &topicUnreg{rcptTo: msg.RcptTo, pkt: msg.CliMsg, sess: sess, del: true}:
+			default:
+				sess.queueOut(ErrServiceUnavailableReply(msg.CliMsg, msg.CliMsg.Timestamp))
+				logs.Warn.Println("cluster: del req failed - hub.unreg queue full, topic ", msg.RcptTo,
+					"; orig sid ", sess.sid)
+			}
 		} else {
 			logs.Warn.Println("cluster: meta request for unknown topic", msg.RcptTo)
 		}
@@ -1198,6 +1207,7 @@ func (c *Cluster) gcProxySessionsForNode(node string) {
 // The session is a multiplexing session, i.e. it handles requests for multiple sessions at origin.
 func (sess *Session) clusterWriteLoop(forTopic string) {
 	terminate := true
+	detached := false
 	defer func() {
 		if terminate {
 			sess.closeRPC()
@@ -1208,6 +1218,10 @@ func (sess *Session) clusterWriteLoop(forTopic string) {
 	}()
 
 	for {
+		if detached && len(sess.send) == 0 {
+			return
+		}
+
 		select {
 		case msg, ok := <-sess.send:
 			if !ok || sess.clnode.endpoint == nil {
@@ -1256,7 +1270,8 @@ func (sess *Session) clusterWriteLoop(forTopic string) {
 			// In both cases the msg does not need to be forwarded to the proxy.
 
 		case <-sess.detach:
-			return
+			// Forward messages queued before the detach request, like an eviction notice.
+			detached = true
 		default:
 			terminate = false
 			return

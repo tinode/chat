@@ -10,6 +10,8 @@ package main
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -211,6 +213,8 @@ type shutDown struct {
 	done chan<- bool
 	// Topic is being deleted as opposite to total system shutdown
 	reason int
+	// ID of the session which has requested the deletion, it's not sent an eviction notice.
+	skipSid string
 }
 
 // Session update: user agent change or background session becoming normal.
@@ -473,6 +477,12 @@ func (t *Topic) handleMetaDel(msg *ClientComMessage, asUid types.Uid, asChan boo
 
 // handleMeta handles metadata requests received via the Topic.meta channel.
 func (t *Topic) handleMeta(msg *ClientComMessage) {
+	if t.isInactive() {
+		// Topic is paused or being deleted.
+		msg.sess.queueOut(ErrLockedReply(msg, types.TimeNow()))
+		return
+	}
+
 	// Request to get/set topic metadata
 	asUid := types.ParseUserId(msg.AsUser)
 	authLevel := auth.Level(msg.AuthLvl)
@@ -645,9 +655,26 @@ func (t *Topic) handleTopicTermination(sd *shutDown) {
 	// In case of a system shutdown don't bother with notifications. They won't be delivered anyway.
 
 	// Tell sessions to remove the topic
-	for s := range t.sessions {
+	for s, pssd := range t.sessions {
+		if sd.reason == StopDeleted {
+			var evicted []types.Uid
+			if s.isMultiplex() {
+				// The proxy topic cannot tell that the master is gone.
+				evicted = pssd.muids
+				if t.cat == types.TopicCatP2P {
+					// Notify both users to cover background sessions too: they are not listed in muids.
+					evicted = slices.Collect(maps.Keys(t.perUser))
+				}
+			} else if t.cat == types.TopicCatP2P && sd.skipSid != "" && s.sid != sd.skipSid {
+				// Other sessions of the requester are told the same as when both users are subscribed.
+				evicted = []types.Uid{pssd.uid}
+			}
+			// Must be queued before detaching.
+			t.sendEvicted(s, evicted, sd.skipSid)
+		}
 		s.detachSession(t.name)
 	}
+	t.rejectPending()
 
 	if t.cat == types.TopicCatGrp {
 		// Update topic subscriber count.
@@ -3416,12 +3443,25 @@ func (t *Topic) replyDelMsg(sess *Session, asUid types.Uid, asChan bool, msg *Cl
 // 1. If requester is the owner then it should have been handled at the hub, log an error.
 // 2. If requester is not the owner, treat it like {leave unsub=true}.
 func (t *Topic) replyDelTopic(sess *Session, asUid types.Uid, msg *ClientComMessage) error {
+	if t.cat == types.TopicCatP2P {
+		if pud, ok := t.perUser[asUid]; !ok || pud.deleted {
+			// Not a subscriber, nothing to delete.
+			sess.queueOut(InfoNoActionReply(msg, types.TimeNow()))
+			return nil
+		}
+		if t.subsCount() == 1 {
+			// The last subscriber: the entire topic must be deleted.
+			t.requestDeletion(sess, msg)
+			return nil
+		}
+	}
+
 	if t.owner != asUid {
 		return t.replyLeaveUnsub(sess, msg, asUid)
 	}
 
-	// This is an indication of a bug.
-	logs.Err.Println("replyDelTopic called by owner (SHOULD NOT HAPPEN!)")
+	// The owner's request was forwarded here by a proxy node.
+	t.requestDeletion(sess, msg)
 	return nil
 }
 
@@ -3540,11 +3580,17 @@ func (t *Topic) replyDelSub(sess *Session, asUid types.Uid, msg *ClientComMessag
 
 	// If all P2P users were deleted, suspend the topic to let it shut down.
 	if t.cat == types.TopicCatP2P && t.subsCount() == 0 {
-		t.markPaused(true)
-		globals.hub.unreg <- &topicUnreg{del: true, sess: nil, rcptTo: t.name, pkt: nil}
+		t.requestDeletion(nil, nil)
 	}
 
 	return nil
+}
+
+// requestDeletion pauses the topic and asks the hub to delete it. `sess` and `msg` are nil if
+// the request is internal, i.e. not made by a client.
+func (t *Topic) requestDeletion(sess *Session, msg *ClientComMessage) {
+	t.markPaused(true)
+	globals.hub.unreg <- &topicUnreg{del: true, sess: sess, rcptTo: t.name, pkt: msg, topic: t}
 }
 
 // replyLeaveUnsub is a request to unsubscribe user and detach all user's sessions from topic.
@@ -3628,8 +3674,7 @@ func (t *Topic) replyLeaveUnsub(sess *Session, msg *ClientComMessage, asUid type
 
 	// If all P2P users were deleted, suspend the topic to let it shut down.
 	if t.cat == types.TopicCatP2P && t.subsCount() == 0 {
-		t.markPaused(true)
-		globals.hub.unreg <- &topicUnreg{del: true, sess: nil, rcptTo: t.name, pkt: nil}
+		t.requestDeletion(nil, nil)
 	}
 
 	return nil
@@ -3682,6 +3727,57 @@ func (t *Topic) evictUser(uid types.Uid, unsub bool, skip string) {
 			if s.sid != skip {
 				s.queueOut(msg)
 			}
+		}
+	}
+}
+
+// sendEvicted tells the session that users are evicted from a deleted topic. A multiplexing
+// session passes it on to the proxy topic which detaches the users' sessions.
+func (t *Topic) sendEvicted(s *Session, uids []types.Uid, skip string) {
+	now := types.TimeNow()
+	sent := make(map[types.Uid]bool, len(uids))
+	for _, uid := range uids {
+		if sent[uid] {
+			continue
+		}
+		sent[uid] = true
+
+		msg := NoErrEvicted("", t.original(uid), now)
+		msg.Ctrl.Params = map[string]any{"unsub": true}
+		msg.SkipSid = skip
+		msg.uid = uid
+		msg.AsUser = uid.UserId()
+		s.queueOut(msg)
+	}
+}
+
+// rejectPending replies to requests left in the queues of a terminating topic.
+func (t *Topic) rejectPending() {
+	now := types.TimeNow()
+	for {
+		select {
+		case msg := <-t.reg:
+			if msg.sess.inflightReqs != nil {
+				msg.sess.inflightReqs.Done()
+			}
+			msg.sess.queueOut(ErrLockedReply(msg, now))
+		case msg := <-t.unreg:
+			// Not a client's request if init is false: no reply is expected.
+			if msg.init {
+				if msg.sess.inflightReqs != nil {
+					msg.sess.inflightReqs.Done()
+				}
+				msg.sess.queueOut(ErrLockedReply(msg, now))
+			}
+		case msg := <-t.meta:
+			msg.sess.queueOut(ErrLockedReply(msg, now))
+		case msg := <-t.clientMsg:
+			// {note} is never replied to.
+			if msg.Pub != nil {
+				msg.sess.queueOut(ErrLockedReply(msg, now))
+			}
+		default:
+			return
 		}
 	}
 }
