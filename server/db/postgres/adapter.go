@@ -2632,13 +2632,12 @@ func (a *adapter) MessageGetAll(topic string, forUser t.Uid, opts *t.QueryOpt) (
 	args := []any{store.DecodeUid(forUser), topic}
 	seqIdConstraint := ""
 	if opts != nil {
-		seqIdConstraint = "AND m.seqid "
 		if len(opts.IdRanges) > 0 {
-			constr, newargs := common.RangesToSql(opts.IdRanges)
-			seqIdConstraint += constr
+			constr, newargs := common.RangesToSql(opts.IdRanges, "m.seqid")
+			seqIdConstraint = "AND " + constr
 			args = append(args, newargs...)
 		} else {
-			seqIdConstraint += "BETWEEN ? AND ?"
+			seqIdConstraint = "AND m.seqid BETWEEN ? AND ?"
 			if opts.Since > 0 {
 				args = append(args, opts.Since)
 			} else {
@@ -2795,8 +2794,8 @@ func messageDeleteList(ctx context.Context, tx pgx.Tx, topic string, toDel *t.De
 		args := []any{topic}
 
 		if len(delRanges) > 0 {
-			rSql, rArgs := common.RangesToSql(delRanges)
-			where += " AND m.seqid " + rSql
+			rSql, rArgs := common.RangesToSql(delRanges, "m.seqid")
+			where += " AND " + rSql
 			args = append(args, rArgs...)
 		}
 
@@ -2840,8 +2839,8 @@ func messageDeleteList(ctx context.Context, tx pgx.Tx, topic string, toDel *t.De
 		// Compose a new query with the new ranges.
 		where = "m.topic=?"
 		args = []any{topic}
-		rSql, rArgs := common.RangesToSql(delRanges)
-		where += " AND m.seqid " + rSql
+		rSql, rArgs := common.RangesToSql(delRanges, "m.seqid")
+		where += " AND " + rSql
 		args = append(args, rArgs...)
 
 		// No need to add anything else: deletedat etc is already accounted for.

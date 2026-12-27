@@ -95,6 +95,9 @@ const (
 	// maxDeleteCount is the maximum allowed number of messages to delete in one call.
 	defaultMaxDeleteCount = 1024
 
+	// Maximum total number of IDs requested through explicit get.data ranges.
+	maxGetDataIDs = 1024
+
 	// Base URL path for serving the streaming API.
 	defaultApiPath = "/"
 

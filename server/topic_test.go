@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"os"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -1433,6 +1435,74 @@ func TestHandleBroadcastPresNewSub(t *testing.T) {
 
 func TestHandleBroadcastPresUnknownSub(t *testing.T) {
 	NoChangeInStatusTest(t, NoSub, "on+rem").tearDown()
+}
+
+func TestFndPublicDoesNotModifySharedMap(t *testing.T) {
+	topic := &Topic{cat: types.TopicCatFnd}
+	s1, s2 := &Session{sid: "s1"}, &Session{sid: "s2"}
+	topic.fndSetPublic(s1, "one")
+
+	// The value which a {meta} response would hold on to.
+	shared := topic.public.(map[string]any)
+	expected := map[string]any{"s1": "one"}
+	check := func(op string) {
+		t.Helper()
+		if !reflect.DeepEqual(shared, expected) {
+			t.Fatalf("%s modified the shared map: %v", op, shared)
+		}
+	}
+
+	topic.fndSetPublic(s2, "two")
+	check("adding a value")
+	topic.fndSetPublic(s1, "changed")
+	check("replacing a value")
+	if !topic.fndSetPublic(s1, nil) {
+		t.Error("removal of an existing value was not reported")
+	}
+	check("removing a value")
+	topic.fndRemovePublic(s2)
+	check("removing a session")
+
+	if topic.fndGetPublic(s1) != "" || topic.fndGetPublic(s2) != "" {
+		t.Error("values were not removed", topic.public)
+	}
+}
+
+func TestReplyGetDescFndReturnsOwnQueryOnly(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 3, types.TopicCatFnd, "fnd-test", true)
+	defer helper.tearDown()
+
+	// The last session has no query.
+	queries := []string{"one", "two", ""}
+	for i, query := range queries {
+		if query != "" {
+			helper.topic.fndSetPublic(helper.sessions[i], query)
+		}
+	}
+	for _, sess := range helper.sessions {
+		if err := helper.topic.replyGetDesc(sess, helper.uids[0], false, nil, &ClientComMessage{Original: "fnd"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	helper.finish()
+
+	for i, query := range queries {
+		if len(helper.results[i].messages) != 1 {
+			t.Fatalf("session %d: expected 1 response, got %d", i, len(helper.results[i].messages))
+		}
+		resp := helper.results[i].messages[0].(*ServerComMessage)
+		if resp.Meta == nil || resp.Meta.Desc == nil {
+			t.Fatalf("session %d: expected {meta desc}", i)
+		}
+		var expected any
+		if query != "" {
+			expected = query
+		}
+		if got := resp.Meta.Desc.Public; !reflect.DeepEqual(got, expected) {
+			t.Errorf("session %d: public expected %v, got %v", i, expected, got)
+		}
+	}
 }
 
 func TestReplyGetDescInvalidOpts(t *testing.T) {
@@ -3321,6 +3391,54 @@ func TestUnregisterSessionWithPendingCall(t *testing.T) {
 
 	if found != 3 {
 		t.Fatal("Expected only {data}, {info}, {ctrl} messages, but some are missing")
+	}
+}
+
+func TestReplyGetDataRanges(t *testing.T) {
+	prev := store.Messages
+	defer func() { store.Messages = prev }()
+	messages := mock_store.NewMockMessagesPersistenceInterface(gomock.NewController(t))
+	store.Messages = messages
+	uid := types.Uid(1)
+	topic := &Topic{
+		name: "grpTest", cat: types.TopicCatGrp,
+		perUser: map[types.Uid]perUserData{uid: {modeGiven: types.ModeRead, modeWant: types.ModeRead}},
+	}
+	for _, tc := range []struct {
+		name   string
+		ranges []MsgRange
+		valid  bool
+	}{
+		{"no ranges", nil, true},
+		{"zero ID", []MsgRange{{}}, false},
+		{"negative low", []MsgRange{{LowId: math.MinInt, HiId: math.MaxInt}}, false},
+		{"negative high", []MsgRange{{LowId: 1, HiId: math.MinInt}}, false},
+		{"empty and reversed", []MsgRange{{LowId: 4, HiId: 4}, {LowId: 7, HiId: 6}}, false},
+		{"mixed invalid", []MsgRange{{LowId: 2}, {LowId: 5, HiId: 5}}, false},
+		{"wide interval", []MsgRange{{LowId: 1, HiId: maxGetDataIDs + 2}}, false},
+		{"over budget", []MsgRange{{LowId: 1, HiId: maxGetDataIDs + 1}, {LowId: 2}}, false},
+		{"exact budget", []MsgRange{{LowId: 1, HiId: maxGetDataIDs}, {LowId: math.MaxInt32}}, true},
+		{"unordered", []MsgRange{{LowId: 8}, {LowId: 2, HiId: 5}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := test_makeSession(uid)
+			msg := &ClientComMessage{Original: topic.name, Id: "get", Timestamp: types.TimeNow()}
+			req := &MsgGetOpts{Limit: 1, IdRanges: tc.ranges}
+			want := http.StatusBadRequest
+			if tc.valid {
+				want = http.StatusNoContent
+				opts := &types.QueryOpt{Limit: 1, IdRanges: rangeSerialize(tc.ranges)}
+				messages.EXPECT().GetAll(topic.name, uid, opts).Return(nil, nil)
+			}
+			err := topic.replyGetData(s, uid, false, req, msg)
+			if (err == nil) != tc.valid || len(s.send) != 1 {
+				t.Fatalf("got error %v and %d responses", err, len(s.send))
+			}
+			got := (<-s.send).(*ServerComMessage).Ctrl
+			if got == nil || got.Code != want || got.Id != msg.Id {
+				t.Errorf("expected status %d for %q, got %+v", want, msg.Id, got)
+			}
+		})
 	}
 }
 

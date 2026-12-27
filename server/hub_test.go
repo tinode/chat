@@ -1,10 +1,17 @@
 package main
 
 import (
+	"net"
+	"net/rpc"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
+	"github.com/tinode/chat/server/concurrency"
+	"github.com/tinode/chat/server/ringhash"
+	"github.com/tinode/chat/server/store"
+	"github.com/tinode/chat/server/store/mock_store"
 	"github.com/tinode/chat/server/store/types"
 )
 
@@ -109,5 +116,370 @@ func TestDeletionRoutingWaitsForGroupInitialization(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("deletion routing did not resume after initialization")
 		}
+	}
+}
+
+func unregTestSession(sid string) *Session {
+	return &Session{sid: sid, send: make(chan any, 10), detach: make(chan string, 10)}
+}
+
+func unregTestRequest(sess *Session, name string, uid types.Uid) *ClientComMessage {
+	return &ClientComMessage{
+		Del:      &MsgClientDel{Topic: name, What: "topic"},
+		Original: name,
+		RcptTo:   name,
+		AsUser:   uid.UserId(),
+		sess:     sess,
+		init:     true,
+	}
+}
+
+func unregTestReply(t *testing.T, sess *Session) *ServerComMessage {
+	t.Helper()
+	select {
+	case msg := <-sess.send:
+		return msg.(*ServerComMessage)
+	default:
+		t.Fatal("no reply")
+		return nil
+	}
+}
+
+func TestTopicUnregForwardsWithoutDeleting(t *testing.T) {
+	owner := types.Uid(1)
+	p2p := owner.P2PName(types.Uid(2))
+	// store.Topics is nil: an attempt to delete panics.
+	for _, tc := range []struct {
+		name    string
+		isProxy bool
+		uid     types.Uid
+	}{
+		{name: p2p, uid: types.Uid(3)},
+		{name: "grpMaster", uid: types.Uid(3)},
+		{name: "grpProxy", isProxy: true, uid: owner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := &Hub{topics: &sync.Map{}}
+			topic := &Topic{name: tc.name, isProxy: tc.isProxy, meta: make(chan *ClientComMessage, 1)}
+			topic.setOwner(owner)
+			hub.topicPut(tc.name, topic)
+
+			sess := unregTestSession("sid")
+			msg := unregTestRequest(sess, tc.name, tc.uid)
+			hub.topicUnreg(sess, tc.name, msg, nil, StopDeleted)
+			if len(topic.meta) != 1 || len(sess.send) != 0 {
+				t.Fatal("request was not forwarded to the topic")
+			}
+			// The queue is full now: the hub must not block.
+			hub.topicUnreg(sess, tc.name, msg, nil, StopDeleted)
+			if code := unregTestReply(t, sess).Ctrl.Code; code != 503 {
+				t.Fatal("unexpected reply", code)
+			}
+		})
+	}
+}
+
+func TestTopicUnregInactiveTopic(t *testing.T) {
+	owner := types.Uid(1)
+	hub := &Hub{topics: &sync.Map{}}
+	topic := &Topic{name: "grpLoading", meta: make(chan *ClientComMessage, 1)}
+	topic.setOwner(owner)
+	topic.markPaused(true)
+	hub.topicPut(topic.name, topic)
+
+	sess := unregTestSession("sid")
+	hub.topicUnreg(sess, topic.name, unregTestRequest(sess, topic.name, owner), nil, StopDeleted)
+	if code := unregTestReply(t, sess).Ctrl.Code; code != 503 {
+		t.Fatal("unexpected reply", code)
+	}
+	if len(topic.meta) != 0 || hub.topicGet(topic.name) != topic {
+		t.Fatal("inactive topic was changed")
+	}
+}
+
+func TestTopicUnregRequestedByTopic(t *testing.T) {
+	name := types.Uid(1).P2PName(types.Uid(2))
+	ctrl := gomock.NewController(t)
+	topics := mock_store.NewMockTopicsPersistenceInterface(ctrl)
+	store.Topics = topics
+	defer func() { store.Topics = nil }()
+
+	hub := &Hub{topics: &sync.Map{}}
+	topic := &Topic{name: name, cat: types.TopicCatP2P, exit: make(chan *shutDown, 1)}
+	hub.topicPut(name, topic)
+
+	// The request of a previous instance of the topic is ignored.
+	if err := hub.topicUnreg(nil, name, nil, &Topic{name: name}, StopDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if hub.topicGet(name) != topic || topic.isInactive() || len(topic.exit) != 0 {
+		t.Fatal("stale request changed the topic")
+	}
+
+	topics.EXPECT().Delete(name, false, true).Return(nil)
+	topic.markPaused(true)
+	sess := unregTestSession("sid")
+	msg := unregTestRequest(sess, name, types.Uid(1))
+	if err := hub.topicUnreg(sess, name, msg, topic, StopDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if code := unregTestReply(t, sess).Ctrl.Code; code != 200 {
+		t.Fatal("unexpected reply", code)
+	}
+	if hub.topicGet(name) != nil {
+		t.Fatal("topic was not removed")
+	}
+	if sd := <-topic.exit; sd.reason != StopDeleted || sd.skipSid != "sid" {
+		t.Fatal("incorrect shutdown request", sd)
+	}
+}
+
+func TestOfflineP2PDeletion(t *testing.T) {
+	first, second := types.Uid(1), types.Uid(2)
+	name := first.P2PName(second)
+	ctrl := gomock.NewController(t)
+	topics := mock_store.NewMockTopicsPersistenceInterface(ctrl)
+	subs := mock_store.NewMockSubsPersistenceInterface(ctrl)
+	oldTopics, oldSubs, oldHub := store.Topics, store.Subs, globals.hub
+	t.Cleanup(func() { store.Topics, store.Subs, globals.hub = oldTopics, oldSubs, oldHub })
+	store.Topics, store.Subs = topics, subs
+	globals.hub = &Hub{topics: &sync.Map{}, routeSrv: make(chan *ServerComMessage, 4)}
+
+	both := []types.Subscription{{User: first.String()}, {User: second.String()}}
+	gomock.InOrder(
+		topics.EXPECT().GetSubs(name, nil).Return(both, nil),
+		subs.EXPECT().Delete(name, first).Return(nil),
+		topics.EXPECT().GetSubs(name, nil).Return(both[1:], nil),
+		topics.EXPECT().GetSubs(name, nil).Return(both[1:], nil),
+		topics.EXPECT().Delete(name, false, true).Return(nil),
+	)
+	remove := func(uid, peer types.Uid, want int) {
+		t.Helper()
+		sess := unregTestSession(uid.String())
+		msg := unregTestRequest(sess, peer.UserId(), uid)
+		msg.RcptTo = name
+		if err := globals.hub.topicUnreg(sess, name, msg, nil, StopDeleted); err != nil {
+			t.Fatal(err)
+		}
+		if code := unregTestReply(t, sess).Ctrl.Code; code != want {
+			t.Fatalf("delete by %v returned %d, want %d", uid, code, want)
+		}
+	}
+	remove(first, second, 200)
+	remove(first, second, 304) // A retry must leave the other user's history intact.
+	remove(second, first, 200) // The default hard=false must still remove the topic.
+}
+
+func TestOfflineP2PDeleteRoutesToMaster(t *testing.T) {
+	oldHub, oldCluster, oldSessions := globals.hub, globals.cluster, globals.sessionStore
+	t.Cleanup(func() { globals.hub, globals.cluster, globals.sessionStore = oldHub, oldCluster, oldSessions })
+	first, second := types.Uid(1), types.Uid(2)
+	name := first.P2PName(second)
+	sess := unregTestSession("remote")
+	globals.sessionStore = &SessionStore{sessCache: map[string]*Session{sess.sid: sess}}
+	ring := ringhash.New(clusterHashReplicas, nil)
+	ring.Add("one", "two")
+	master, remote := "one", "two"
+	if ring.Get(name) == remote {
+		master, remote = remote, master
+	}
+	outbound := &ClusterNode{p2mSender: make(chan *ClusterReq, 1)}
+	globals.cluster = &Cluster{ring: ring, thisNodeName: remote, nodes: map[string]*ClusterNode{master: outbound}}
+	globals.hub = &Hub{topics: &sync.Map{}, unreg: make(chan *topicUnreg, 1), routeSrv: make(chan *ServerComMessage, 1)}
+	sess.del(unregTestRequest(sess, second.UserId(), first))
+	if len(globals.hub.unreg) != 1 {
+		t.Fatal("delete did not reach the local hub")
+	}
+	del := <-globals.hub.unreg
+	if err := globals.hub.topicUnreg(sess, del.rcptTo, del.pkt, nil, StopDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if len(outbound.p2mSender) != 1 || len(sess.send) != 0 {
+		t.Fatal("expected forwarding without a local reply")
+	}
+
+	// Deliver the request to the owning hub. Use an in-memory RPC connection
+	// to check that the reply reaches the session without a proxy topic.
+	client, server := net.Pipe()
+	node := &ClusterNode{endpoint: rpc.NewClient(client), connected: true, rpcDone: make(chan *rpc.Call, 1)}
+	defer node.endpoint.Close()
+	globals.cluster = &Cluster{ring: ring, thisNodeName: master, nodes: map[string]*ClusterNode{remote: node},
+		proxyEventQueue: concurrency.NewGoRoutinePool(1)}
+	defer globals.cluster.proxyEventQueue.Stop()
+	rpcServer := rpc.NewServer()
+	if err := rpcServer.Register(globals.cluster); err != nil {
+		t.Fatal(err)
+	}
+	go rpcServer.ServeConn(server)
+	var rejected bool
+	if err := node.endpoint.Call("Cluster.TopicMaster", <-outbound.p2mSender, &rejected); err != nil || rejected {
+		t.Fatalf("master rejected deletion: %v", err)
+	}
+	if len(globals.hub.unreg) != 1 || len(globals.sessionStore.sessCache) != 1 {
+		t.Fatal("expected a hub request without a persistent multiplexing session")
+	}
+	req := <-globals.hub.unreg
+	if !req.del || req.rcptTo != name || req.pkt.AsUser != first.UserId() || !req.pkt.init {
+		t.Fatal("incorrect deletion request")
+	}
+	oldTopics := store.Topics
+	t.Cleanup(func() { store.Topics = oldTopics })
+	topics := mock_store.NewMockTopicsPersistenceInterface(gomock.NewController(t))
+	store.Topics = topics
+	topics.EXPECT().GetSubs(name, nil).Return([]types.Subscription{{User: first.String()}}, nil)
+	topics.EXPECT().Delete(name, false, true).Return(nil)
+	if err := globals.hub.topicUnreg(req.sess, req.rcptTo, req.pkt, nil, StopDeleted); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case call := <-node.rpcDone:
+		if call.Error != nil {
+			t.Fatal(call.Error)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the reply")
+	}
+	if reply := unregTestReply(t, sess); reply.Ctrl.Code != 200 || reply.Ctrl.Topic != second.UserId() {
+		t.Fatal("incorrect reply", reply)
+	}
+}
+
+func TestReplyDelTopic(t *testing.T) {
+	first, second, stranger := types.Uid(1), types.Uid(2), types.Uid(3)
+	name := first.P2PName(second)
+	globals.hub = &Hub{unreg: make(chan *topicUnreg, 1)}
+	defer func() { globals.hub = nil }()
+
+	topic := &Topic{name: name, cat: types.TopicCatP2P,
+		perUser: map[types.Uid]perUserData{first: {}, second: {deleted: true}}}
+
+	for _, uid := range []types.Uid{second, stranger} {
+		sess := unregTestSession("sid")
+		topic.replyDelTopic(sess, uid, unregTestRequest(sess, name, uid))
+		if code := unregTestReply(t, sess).Ctrl.Code; code != 304 {
+			t.Fatal("unexpected reply", code)
+		}
+		if len(globals.hub.unreg) != 0 || topic.isInactive() {
+			t.Fatal("non-subscriber initiated deletion")
+		}
+	}
+
+	sess := unregTestSession("sid")
+	msg := unregTestRequest(sess, name, first)
+	topic.replyDelTopic(sess, first, msg)
+	req := <-globals.hub.unreg
+	if !req.del || req.topic != topic || req.pkt != msg || req.sess != sess || !topic.isInactive() {
+		t.Fatal("last subscriber did not initiate deletion", req)
+	}
+
+	// A paused topic rejects requests.
+	topic.handleMeta(msg)
+	if code := unregTestReply(t, sess).Ctrl.Code; code != 503 {
+		t.Fatal("unexpected reply", code)
+	}
+}
+
+func TestTopicTerminationNotifiesProxy(t *testing.T) {
+	first, second := types.Uid(1), types.Uid(2)
+	name := first.P2PName(second)
+	msess := unregTestSession("msess")
+	msess.proto = MULTIPLEX
+	pending := unregTestSession("pending")
+	sibling := unregTestSession("sibling")
+	requester := unregTestSession("requester")
+	topic := &Topic{
+		name: name,
+		cat:  types.TopicCatP2P,
+		perUser: map[types.Uid]perUserData{
+			first:  {topicName: second.UserId()},
+			second: {topicName: first.UserId()},
+		},
+		// A background session: its user is not listed.
+		sessions: map[*Session]perSessionData{msess: {}, sibling: {uid: first}, requester: {uid: first}},
+		meta:     make(chan *ClientComMessage, 1),
+	}
+	topic.meta <- unregTestRequest(pending, name, first)
+
+	topic.handleTopicTermination(&shutDown{reason: StopDeleted, skipSid: "requester"})
+
+	evicted := map[types.Uid]bool{}
+	for len(msess.send) > 0 {
+		msg := unregTestReply(t, msess)
+		if msg.Ctrl.Code != 205 || msg.SkipSid != "requester" || msg.AsUser != msg.uid.UserId() {
+			t.Fatal("incorrect eviction notice", msg.describe())
+		}
+		evicted[msg.uid] = true
+	}
+	if len(evicted) != 2 || !evicted[first] || !evicted[second] {
+		t.Fatal("not all users were evicted", evicted)
+	}
+	if len(msess.detach) != 1 {
+		t.Fatal("session was not detached")
+	}
+	if code := unregTestReply(t, sibling).Ctrl.Code; code != 205 {
+		t.Fatal("requester's other session was not notified", code)
+	}
+	if len(requester.send) != 0 || len(requester.detach) != 1 {
+		t.Fatal("requesting session must be detached without a notice")
+	}
+	if code := unregTestReply(t, pending).Ctrl.Code; code != 503 {
+		t.Fatal("unexpected reply to a pending request", code)
+	}
+}
+
+func TestHubShutdownWhileTopicIsLoading(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		ctrl := gomock.NewController(t)
+		topics := mock_store.NewMockTopicsPersistenceInterface(ctrl)
+		store.Topics = topics
+		globals.shuttingDown = true
+
+		hub := &Hub{topics: &sync.Map{}, shutdown: make(chan chan<- bool)}
+		topic := &Topic{
+			name:        "sys",
+			xoriginal:   "sys",
+			perUser:     make(map[types.Uid]perUserData),
+			exit:        make(chan *shutDown, 1),
+			done:        make(chan struct{}),
+			initialized: make(chan struct{}),
+		}
+		topic.markPaused(true)
+		hub.topicPut(topic.name, topic)
+
+		loaded := make(chan struct{})
+		topics.EXPECT().Get("sys").DoAndReturn(func(string) (*types.Topic, error) {
+			<-loaded
+			if failed {
+				return nil, nil
+			}
+			return &types.Topic{}, nil
+		})
+		if !failed {
+			topics.EXPECT().GetSubs("sys", nil).Return(nil, nil)
+		}
+
+		go hub.run()
+		go topicInit(topic, &ClientComMessage{RcptTo: "sys", Original: "sys"}, hub)
+
+		hubdone := make(chan bool, 1)
+		hub.shutdown <- hubdone
+		// Finish loading only after the hub has asked the topic to exit.
+		for deadline := time.Now().Add(time.Second); len(topic.exit) == 0; {
+			if time.Now().After(deadline) {
+				t.Fatal("topic was not asked to exit")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(loaded)
+
+		select {
+		case <-hubdone:
+		case <-time.After(time.Second):
+			t.Fatalf("hub shutdown hangs (failed=%v)", failed)
+		}
+		<-topic.initialized
+
+		globals.shuttingDown = false
+		store.Topics = nil
 	}
 }

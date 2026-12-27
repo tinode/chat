@@ -1030,6 +1030,11 @@ Supported only for `me` and group topics.
 Query message history. Server sends `{data}` messages matching parameters provided in the `data` field of the query.
 The `id` field of the data messages is not provided as it's common for data messages. When all `{data}` messages are transmitted, a `{ctrl}` message is sent.
 
+On MySQL and PostgreSQL, `data.ranges` can select specific message IDs in place of `since` and `before`.
+Each entry includes a positive `low` and an optional exclusive `hi` greater than `low`. An omitted or zero `hi` selects just `low`.
+The server rejects malformed ranges and requests for more than 1,024 IDs with a 400 response.
+Overlapping ranges count separately toward this limit, even when `data.limit` is smaller.
+
 * `{get what="del"}`
 
 Query message deletion history. Server responds with a `{meta}` message containing a list of deleted message ranges.

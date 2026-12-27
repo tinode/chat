@@ -319,6 +319,21 @@ func (s *Session) queueOut(msg *ServerComMessage) bool {
 		return true
 	}
 
+	if s.proxyReq == ProxyReqDelTopic {
+		// No multiplexing session exists for this one-off request.
+		c := globals.cluster
+		if c == nil || c.proxyEventQueue == nil {
+			return false
+		}
+		c.proxyEventQueue.Schedule(func() {
+			resp := &ClusterResp{OrigReqType: s.proxyReq, OrigSid: s.sid, SrvMsg: msg}
+			if err := s.clnode.masterToProxyAsync(resp); err != nil {
+				logs.Warn.Println("cluster: failed to return topic deletion reply", s.sid, err)
+			}
+		})
+		return true
+	}
+
 	if s.multi != nil {
 		// In case of a cluster we need to pass a copy of the actual session.
 		msg.sess = s
@@ -895,6 +910,7 @@ func (s *Session) acc(msg *ClientComMessage) {
 		if authHdl == nil {
 			logs.Warn.Println("s.acc: unknown authentication scheme", msg.Acc.TmpScheme, s.sid)
 			s.queueOut(ErrAuthUnknownScheme(msg.Id, "", msg.Timestamp))
+			return
 		}
 
 		var err error
@@ -1354,8 +1370,12 @@ func (s *Session) expandTopicName(msg *ClientComMessage) (string, *ServerComMess
 		routeTo = uid1.P2PName(uid2)
 	} else if tmp := types.ChnToGrp(msg.Original); tmp != "" {
 		routeTo = tmp
-	} else {
+	} else if _, ok := types.ParseTopicCat(msg.Original); ok {
 		routeTo = msg.Original
+	} else {
+		// Unrecognized topic name. Reject it here: downstream code assumes valid topic names.
+		logs.Warn.Println("s.etn: invalid topic name", s.sid)
+		return "", ErrMalformed(msg.Id, msg.Original, msg.Timestamp)
 	}
 
 	return routeTo, nil

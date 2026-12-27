@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"path/filepath"
 	"reflect"
@@ -50,6 +51,29 @@ func rangeDeserialize(in []types.Range) []MsgRange {
 	}
 
 	return out
+}
+
+// validGetDataRanges bounds the total number of requested IDs, counting overlaps
+// separately. An omitted high bound denotes one ID.
+func validGetDataRanges(ranges []MsgRange) bool {
+	remaining := maxGetDataIDs
+	for _, r := range ranges {
+		if r.LowId <= 0 || r.LowId > math.MaxInt32 {
+			return false
+		}
+		width := 1
+		if r.HiId != 0 {
+			if r.HiId <= r.LowId || r.HiId-1 > math.MaxInt32 {
+				return false
+			}
+			width = r.HiId - r.LowId
+		}
+		if width > remaining {
+			return false
+		}
+		remaining -= width
+	}
+	return true
 }
 
 // Convert wire protocol ranges into database ranges.
@@ -836,7 +860,8 @@ func mergeInterfaces(dst, src any) (any, bool) {
 	return dst, changed
 }
 
-// Deep copy maps.
+// mergeMaps returns dst updated with values from src. Neither dst nor the maps nested in it are
+// modified: they may be referenced by responses which sessions are serializing concurrently.
 func mergeMaps(dst, src map[string]any) (map[string]any, bool) {
 	var changed bool
 
@@ -844,9 +869,7 @@ func mergeMaps(dst, src map[string]any) (map[string]any, bool) {
 		return dst, changed
 	}
 
-	if dst == nil {
-		dst = make(map[string]any)
-	}
+	dst = copyMap(dst)
 
 	for key, val := range src {
 		xval := reflect.ValueOf(val)

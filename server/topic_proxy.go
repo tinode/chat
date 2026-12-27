@@ -100,6 +100,7 @@ func (t *Topic) runProxy(hub *Hub) {
 				for s := range t.sessions {
 					s.detachSession(t.name)
 				}
+				t.rejectPending()
 
 				if err := globals.cluster.topicProxyGone(t.name); err != nil {
 					logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
@@ -119,6 +120,7 @@ func (t *Topic) runProxy(hub *Hub) {
 			for s := range t.sessions {
 				s.detachSession(t.name)
 			}
+			t.rejectPending()
 
 			if err := globals.cluster.topicProxyGone(t.name); err != nil {
 				logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
@@ -211,7 +213,7 @@ func (t *Topic) proxyMasterResponse(msg *ClusterResp, killTimer *time.Timer) {
 			t.handleProxyBroadcast(msg.SrvMsg)
 		case msg.SrvMsg.Ctrl != nil:
 			// Ctrl broadcast. E.g. for user eviction.
-			t.proxyCtrlBroadcast(msg.SrvMsg)
+			t.proxyCtrlBroadcast(msg.SrvMsg, killTimer)
 		default:
 		}
 	} else {
@@ -287,7 +289,7 @@ func (t *Topic) handleProxyBroadcast(msg *ServerComMessage) {
 }
 
 // proxyCtrlBroadcast broadcasts a ctrl command to certain sessions attached to this proxy topic.
-func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage) {
+func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage, killTimer *time.Timer) {
 	if msg.Ctrl.Code == http.StatusResetContent && msg.Ctrl.Text == "evicted" {
 		// We received a ctrl command for evicting a user.
 		if msg.uid.IsZero() {
@@ -301,6 +303,10 @@ func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage) {
 					sess.queueOut(msg)
 				}
 			}
+		}
+		if len(t.sessions) == 0 {
+			// Unload the proxy, otherwise it may outlive the master topic.
+			killTimer.Reset(idleProxyTopicTimeout)
 		}
 	}
 }

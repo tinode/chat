@@ -1043,6 +1043,28 @@ func TestDispatchNoteOnNonSubscribedTopic(t *testing.T) {
 	verifyResponseCodes(&r, []int{http.StatusConflict}, t)
 }
 
+func TestDispatchAccUnknownTempScheme(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ss := mock_store.NewMockPersistentStorageInterface(ctrl)
+	prev := store.Store
+	store.Store = ss
+	defer func() { store.Store = prev }()
+	ss.EXPECT().GetLogicalAuthHandler("unknown").Return(nil)
+
+	s := test_makeSession(0)
+	s.authLvl = auth.LevelNone
+	acc := &MsgClientAcc{Id: "123", TmpScheme: "unknown"}
+	s.dispatch(&ClientComMessage{Acc: acc})
+
+	if len(s.send) != 1 {
+		t.Fatalf("expected one response, got %d", len(s.send))
+	}
+	got := (<-s.send).(*ServerComMessage).Ctrl
+	if got == nil || got.Id != acc.Id || got.Code != http.StatusUnauthorized || got.Text != "unknown authentication scheme" {
+		t.Fatalf("expected unknown authentication scheme response, got %+v", got)
+	}
+}
+
 func TestDispatchAccNew(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ss := mock_store.NewMockPersistentStorageInterface(ctrl)

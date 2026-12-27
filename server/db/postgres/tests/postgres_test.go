@@ -635,6 +635,16 @@ func TestMessageGetAll(t *testing.T) {
 	if len(gotMsgs) != 3 {
 		t.Error(mismatchErrorString("Messages length zero uid", len(gotMsgs), 3))
 	}
+
+	// ID 2 is hidden from this user, and ID 1 also exists in another topic.
+	opts = types.QueryOpt{IdRanges: []types.Range{{Low: 1}, {Low: 2, Hi: 4}}}
+	gotMsgs, err = adp.MessageGetAll(testData.Topics[0].Id, types.ParseUid(testData.Users[0].Id), &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotMsgs) != 2 || gotMsgs[0].SeqId != 3 || gotMsgs[1].SeqId != 1 {
+		t.Errorf("expected visible messages 3 and 1, got %+v", gotMsgs)
+	}
 }
 
 func TestFileGet(t *testing.T) {

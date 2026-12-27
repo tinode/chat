@@ -1370,24 +1370,38 @@ const (
 	TopicCatSlf
 )
 
-// GetTopicCat given topic name returns topic category.
-func GetTopicCat(name string) TopicCat {
+// ParseTopicCat given topic name returns topic category.
+// The second return value is false if the name is too short or has an unrecognized prefix.
+func ParseTopicCat(name string) (TopicCat, bool) {
+	if len(name) < 3 {
+		return 0, false
+	}
 	switch name[:3] {
 	case "usr":
-		return TopicCatMe
+		return TopicCatMe, true
 	case "p2p":
-		return TopicCatP2P
+		return TopicCatP2P, true
 	case "grp", "chn":
-		return TopicCatGrp
+		return TopicCatGrp, true
 	case "fnd":
-		return TopicCatFnd
+		return TopicCatFnd, true
 	case "sys":
-		return TopicCatSys
+		return TopicCatSys, true
 	case "slf":
-		return TopicCatSlf
+		return TopicCatSlf, true
 	default:
+		return 0, false
+	}
+}
+
+// GetTopicCat given topic name returns topic category. Panics if the name is invalid:
+// use ParseTopicCat to validate untrusted names.
+func GetTopicCat(name string) TopicCat {
+	cat, ok := ParseTopicCat(name)
+	if !ok {
 		panic("invalid topic type for name '" + name + "'")
 	}
+	return cat
 }
 
 // IsEphemeralTopic checks if the topic is ephemeral, i.e. it's a reference to the user,

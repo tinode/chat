@@ -629,8 +629,7 @@ func BenchmarkUidGeneratorGet(b *testing.B) {
 		b.Fatalf("Failed to initialize generator: %v", err)
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = ug.Get()
 	}
 }
@@ -643,8 +642,7 @@ func BenchmarkUidGeneratorGetStr(b *testing.B) {
 		b.Fatalf("Failed to initialize generator: %v", err)
 	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = ug.GetStr()
 	}
 }
@@ -660,8 +658,7 @@ func BenchmarkUidGeneratorDecodeUid(b *testing.B) {
 	// Pre-generate a UID to decode
 	uid := ug.Get()
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = ug.DecodeUid(uid)
 	}
 }
@@ -676,8 +673,7 @@ func BenchmarkUidGeneratorEncodeInt64(b *testing.B) {
 
 	val := int64(12345)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_ = ug.EncodeInt64(val)
 	}
 }
