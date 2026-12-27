@@ -349,6 +349,96 @@ func TestOfflineP2PDeleteRoutesToMaster(t *testing.T) {
 	}
 }
 
+func TestLeaveUnloadedTopicFromProxy(t *testing.T) {
+	oldHub, oldCluster, oldSessions, oldSubs, oldTopics :=
+		globals.hub, globals.cluster, globals.sessionStore, store.Subs, store.Topics
+	t.Cleanup(func() {
+		globals.hub, globals.cluster, globals.sessionStore = oldHub, oldCluster, oldSessions
+		store.Subs, store.Topics = oldSubs, oldTopics
+	})
+	ctrl := gomock.NewController(t)
+	topics := mock_store.NewMockTopicsPersistenceInterface(ctrl)
+	subs := mock_store.NewMockSubsPersistenceInterface(ctrl)
+	store.Topics, store.Subs = topics, subs
+
+	owner, member := types.Uid(1), types.Uid(2)
+	const name = "grpTest"
+	ring := ringhash.New(clusterHashReplicas, nil)
+	ring.Add("one")
+	node := &ClusterNode{name: "two", msess: map[string]struct{}{}}
+	globals.cluster = &Cluster{ring: ring, thisNodeName: "one", nodes: map[string]*ClusterNode{"two": node}}
+	// The multiplexing session: replies end up in its queue.
+	msess := unregTestSession(name + "-two")
+	msess.proto = MULTIPLEX
+	globals.sessionStore = &SessionStore{sessCache: map[string]*Session{msess.sid: msess}}
+	globals.hub = &Hub{topics: &sync.Map{}, unreg: make(chan *topicUnreg, 1), routeSrv: make(chan *ServerComMessage, 4)}
+
+	leave := func(uid types.Uid, unsub bool) {
+		t.Helper()
+		var rejected bool
+		if err := globals.cluster.TopicMaster(&ClusterReq{
+			Node:      "two",
+			Signature: ring.Signature(),
+			ReqType:   ProxyReqLeave,
+			RcptTo:    name,
+			CliMsg: &ClientComMessage{Id: "1", AsUser: uid.UserId(), Original: name, RcptTo: name,
+				Leave: &MsgClientLeave{Unsub: unsub}, Timestamp: types.TimeNow()},
+			Sess: &ClusterSess{Sid: "remote", Uid: uid},
+		}, &rejected); err != nil || rejected {
+			t.Fatal("master rejected the request", err)
+		}
+	}
+	reply := func(code int) *ServerComMessage {
+		t.Helper()
+		msg := unregTestReply(t, msess)
+		if msg.Ctrl.Code != code {
+			t.Fatalf("returned %d, want %d", msg.Ctrl.Code, code)
+		}
+		return msg
+	}
+
+	leave(member, false)
+	reply(200)
+	if len(globals.hub.unreg) != 0 {
+		t.Fatal("plain leave must not reach the hub")
+	}
+
+	unsubscribe := func(uid types.Uid) {
+		t.Helper()
+		leave(uid, true)
+		req := <-globals.hub.unreg
+		if err := globals.hub.topicUnreg(req.sess, req.rcptTo, req.pkt, nil, StopDeleted); err != nil {
+			t.Fatal(err)
+		}
+	}
+	both := []types.Subscription{
+		{User: owner.String(), ModeWant: types.ModeCFull, ModeGiven: types.ModeCFull},
+		{User: member.String(), ModeWant: types.ModeCPublic, ModeGiven: types.ModeCPublic},
+	}
+	topics.EXPECT().GetSubs(name, nil).Return(both, nil).Times(2)
+	subs.EXPECT().Delete(name, member).Return(nil)
+
+	// The owner cannot unsubscribe, and the topic must not be deleted.
+	unsubscribe(owner)
+	reply(403)
+	unsubscribe(member)
+	if msg := reply(200); !msg.evict || msg.uid != member {
+		t.Fatal("proxy is not told to detach the user's sessions", msg.uid)
+	}
+
+	// The topic was loaded while the request was in the hub's queue.
+	topic := &Topic{name: name, unreg: make(chan *ClientComMessage, 1)}
+	leave(member, true)
+	req := <-globals.hub.unreg
+	globals.hub.topics.Store(name, topic)
+	if err := globals.hub.topicUnreg(req.sess, req.rcptTo, req.pkt, nil, StopDeleted); err != nil {
+		t.Fatal(err)
+	}
+	if len(topic.unreg) != 1 || <-topic.unreg != req.pkt {
+		t.Fatal("request was not passed to the topic")
+	}
+}
+
 func TestReplyDelTopic(t *testing.T) {
 	first, second, stranger := types.Uid(1), types.Uid(2), types.Uid(3)
 	name := first.P2PName(second)

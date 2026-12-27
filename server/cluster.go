@@ -595,8 +595,11 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 	case ProxyReqLeave:
 		if t := globals.hub.topicGet(msg.RcptTo); t != nil {
 			t.unreg <- msg.CliMsg
+		} else if msg.CliMsg.Leave != nil && msg.CliMsg.Leave.Unsub {
+			unregUnloadedTopic(msg.CliMsg, sess)
 		} else {
-			logs.Warn.Println("cluster: leave request for unknown topic", msg.RcptTo)
+			// Nothing to detach from a topic which is not loaded.
+			sess.queueOut(NoErrReply(msg.CliMsg, msg.CliMsg.Timestamp))
 		}
 
 	case ProxyReqMeta:
@@ -609,14 +612,7 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 					"; orig sid ", sess.sid)
 			}
 		} else if msg.CliMsg.Del != nil && msg.CliMsg.MetaWhat == constMsgDelTopic {
-			// The master topic is not loaded: the hub handles the deletion of an offline topic.
-			select {
-			case globals.hub.unreg <- &topicUnreg{rcptTo: msg.RcptTo, pkt: msg.CliMsg, sess: sess, del: true}:
-			default:
-				sess.queueOut(ErrServiceUnavailableReply(msg.CliMsg, msg.CliMsg.Timestamp))
-				logs.Warn.Println("cluster: del req failed - hub.unreg queue full, topic ", msg.RcptTo,
-					"; orig sid ", sess.sid)
-			}
+			unregUnloadedTopic(msg.CliMsg, sess)
 		} else {
 			logs.Warn.Println("cluster: meta request for unknown topic", msg.RcptTo)
 		}
@@ -651,6 +647,17 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 	}
 
 	return nil
+}
+
+// unregUnloadedTopic asks the hub to delete a topic or a subscription while the master topic is not loaded.
+func unregUnloadedTopic(msg *ClientComMessage, sess *Session) {
+	select {
+	case globals.hub.unreg <- &topicUnreg{rcptTo: msg.RcptTo, pkt: msg, sess: sess, del: true}:
+	default:
+		sess.queueOut(ErrServiceUnavailableReply(msg, msg.Timestamp))
+		logs.Warn.Println("cluster: unreg req failed - hub.unreg queue full, topic ", msg.RcptTo,
+			"; orig sid ", sess.sid)
+	}
 }
 
 // TopicProxy is a gRPC endpoint at topic proxy which receives topic master responses.

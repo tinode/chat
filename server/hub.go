@@ -405,6 +405,7 @@ func (h *Hub) topicsStateForUser(uid types.Uid, suspended bool) {
 // The topic does the same, without a request, when the last user unsubscribes.
 //
 // 1.2 Topic is offline
+// {leave unsub=true} from a proxy of an offline topic is handled the same way, except the owner is refused.
 // 1.2.1 If requester is the owner
 // 1.2.1.1 Hub deletes topic from database
 // 1.2.2 If not the owner
@@ -427,6 +428,8 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 			asUid = types.ParseUserId(msg.AsUser)
 		}
 		t := h.topicGet(topic)
+		// The request is {leave unsub=true} rather than {del topic}.
+		unsub := msg != nil && msg.Leave != nil
 		if origin != nil && origin != t {
 			// The topic which asked to be deleted is no longer registered.
 			if msg == nil {
@@ -441,7 +444,15 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 			// Case 1.1: topic is online
 			// Take category from the name: t.cat is not safe to read while the topic is loading.
 			cat := types.GetTopicCat(topic)
-			if origin == nil && t.isInactive() {
+			if unsub {
+				// The topic got loaded while the request was in flight: it unsubscribes the user.
+				select {
+				case t.unreg <- msg:
+				default:
+					sess.queueOut(ErrServiceUnavailableReply(msg, now))
+					logs.Err.Println("hub.topicUnreg: topic's unreg queue is full", topic, sess.sid)
+				}
+			} else if origin == nil && t.isInactive() {
 				// The topic is still loading or is already being deleted.
 				sess.queueOut(ErrLockedReply(msg, now))
 			} else if origin != nil || (!t.isProxy && cat != types.TopicCatP2P && !asUid.IsZero() &&
@@ -599,6 +610,10 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 
 				// Inform plugin that the subscription was deleted.
 				pluginSubscription(sub, plgActDel)
+			} else if unsub {
+				// The owner cannot unsubscribe.
+				sess.queueOut(ErrPermissionDeniedReply(msg, now))
+				return nil
 			} else {
 				// Case 1.2.1.1: owner, delete the group topic from db. Only group topics have owners.
 				// We don't know if the group topic is a channel, but cleaning it as a channel does no harm
