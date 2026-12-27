@@ -253,7 +253,7 @@ func TestOfflineP2PDeletion(t *testing.T) {
 		topics.EXPECT().GetSubs(name, nil).Return(both[1:], nil),
 		topics.EXPECT().Delete(name, false, true).Return(nil),
 	)
-	remove := func(uid, peer types.Uid, want int) {
+	remove := func(uid, peer types.Uid, want int, evicted types.Uid) {
 		t.Helper()
 		sess := unregTestSession(uid.String())
 		msg := unregTestRequest(sess, peer.UserId(), uid)
@@ -261,13 +261,18 @@ func TestOfflineP2PDeletion(t *testing.T) {
 		if err := globals.hub.topicUnreg(sess, name, msg, nil, StopDeleted); err != nil {
 			t.Fatal(err)
 		}
-		if code := unregTestReply(t, sess).Ctrl.Code; code != want {
-			t.Fatalf("delete by %v returned %d, want %d", uid, code, want)
+		reply := unregTestReply(t, sess)
+		if reply.Ctrl.Code != want {
+			t.Fatalf("delete by %v returned %d, want %d", uid, reply.Ctrl.Code, want)
+		}
+		if !reply.evict || reply.uid != evicted {
+			t.Fatalf("delete by %v evicts %v, want %v", uid, reply.uid, evicted)
 		}
 	}
-	remove(first, second, 200)
-	remove(first, second, 304) // A retry must leave the other user's history intact.
-	remove(second, first, 200) // The default hard=false must still remove the topic.
+	remove(first, second, 200, first)
+	remove(first, second, 304, first) // A retry must leave the other user's history intact.
+	// The default hard=false must still remove the topic. Zero uid: the topic is gone.
+	remove(second, first, 200, types.ZeroUid)
 }
 
 func TestOfflineP2PDeleteRoutesToMaster(t *testing.T) {
@@ -424,6 +429,72 @@ func TestTopicTerminationNotifiesProxy(t *testing.T) {
 	}
 	if code := unregTestReply(t, pending).Ctrl.Code; code != 503 {
 		t.Fatal("unexpected reply to a pending request", code)
+	}
+}
+
+func TestProxyEvictsSessionsOnOfflineDeletion(t *testing.T) {
+	first, second := types.Uid(1), types.Uid(2)
+	requester := unregTestSession("requester")
+	sibling := unregTestSession("sibling")
+	other := unregTestSession("other")
+	oldSessions := globals.sessionStore
+	t.Cleanup(func() { globals.sessionStore = oldSessions })
+	globals.sessionStore = &SessionStore{sessCache: map[string]*Session{requester.sid: requester}}
+
+	topic := &Topic{
+		name:      "grpTest",
+		xoriginal: "grpTest",
+		cat:       types.TopicCatGrp,
+		isProxy:   true,
+		sessions: map[*Session]perSessionData{
+			requester: {uid: first},
+			sibling:   {uid: first},
+			other:     {uid: second, isChanSub: true},
+		},
+	}
+	killTimer := time.NewTimer(time.Hour)
+	killTimer.Stop()
+	respond := func(uid types.Uid) {
+		topic.proxyMasterResponse(&ClusterResp{
+			SrvMsg:      NoErr("1", "grpTest", time.Now()),
+			OrigSid:     requester.sid,
+			OrigReqType: ProxyReqMeta,
+			Evict:       true,
+			EvictUid:    uid,
+		}, killTimer)
+	}
+	evicted := func(sess *Session, name string) {
+		t.Helper()
+		msg := unregTestReply(t, sess)
+		if msg.Ctrl.Code != 205 || msg.Ctrl.Topic != name {
+			t.Fatal("incorrect eviction notice", msg.describe())
+		}
+		if len(sess.detach) != 1 {
+			t.Fatal("session was not detached", sess.sid)
+		}
+	}
+
+	// One user unsubscribed.
+	respond(first)
+	evicted(sibling, "grpTest")
+	if code := unregTestReply(t, requester).Ctrl.Code; code != 200 || len(requester.send) != 0 {
+		t.Fatal("requester must get only the reply to the request", code)
+	}
+	if len(requester.detach) != 1 {
+		t.Fatal("requester was not detached")
+	}
+	if len(topic.sessions) != 1 || len(other.send) != 0 || len(other.detach) != 0 {
+		t.Fatal("unrelated session was affected")
+	}
+
+	// The topic was deleted.
+	respond(types.ZeroUid)
+	evicted(other, "chnTest")
+	if len(topic.sessions) != 0 {
+		t.Fatal("sessions were not removed", topic.sessions)
+	}
+	if !killTimer.Stop() {
+		t.Fatal("unload timer was not started")
 	}
 }
 

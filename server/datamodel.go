@@ -853,6 +853,8 @@ type ServerComMessage struct {
 	SkipSid string `json:"-"`
 	// User id affected by this message.
 	uid types.Uid
+	// Cluster only: tell the topic proxy to detach sessions of user `uid`, or all of them if it's zero.
+	evict bool
 }
 
 // Deep-shallow copy of ServerComMessage. Deep copy of service fields,
@@ -869,6 +871,7 @@ func (src *ServerComMessage) copy() *ServerComMessage {
 		sess:      src.sess,
 		SkipSid:   src.SkipSid,
 		uid:       src.uid,
+		evict:     src.evict,
 	}
 
 	dst.Ctrl = src.Ctrl.copy()

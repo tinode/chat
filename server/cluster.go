@@ -234,6 +234,12 @@ type ClusterResp struct {
 
 	// Original request type.
 	OrigReqType ProxyReqType
+
+	// The request ended a subscription while the topic was not loaded at the master:
+	// the proxy must detach the affected sessions.
+	Evict bool
+	// User whose sessions are to be detached. Zero: all sessions, the topic is gone.
+	EvictUid types.Uid
 }
 
 // ClusterPing is used to detect node restarts.
@@ -1266,6 +1272,9 @@ func (sess *Session) clusterWriteLoop(forTopic string) {
 				response.OrigReqType = srvMsg.sess.proxyReq
 				response.OrigSid = srvMsg.sess.sid
 				srvMsg.AsUser = srvMsg.sess.uid.UserId()
+				if srvMsg.evict {
+					response.Evict, response.EvictUid = true, srvMsg.uid
+				}
 
 				switch srvMsg.sess.proxyReq {
 				case ProxyReqJoin, ProxyReqLeave, ProxyReqMeta, ProxyReqBgSession, ProxyReqMeUserAgent, ProxyReqCall:

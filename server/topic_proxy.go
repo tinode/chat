@@ -217,6 +217,10 @@ func (t *Topic) proxyMasterResponse(msg *ClusterResp, killTimer *time.Timer) {
 		default:
 		}
 	} else {
+		if msg.Evict {
+			t.evictProxySessions(msg.EvictUid, msg.OrigSid, killTimer)
+		}
+
 		sess := globals.sessionStore.Get(msg.OrigSid)
 		if sess == nil {
 			logs.Warn.Printf("proxy topic[%s]: session %s not found; already terminated?", t.name, msg.OrigSid)
@@ -308,6 +312,29 @@ func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage, killTimer *time.Timer)
 			// Unload the proxy, otherwise it may outlive the master topic.
 			killTimer.Reset(idleProxyTopicTimeout)
 		}
+	}
+}
+
+// evictProxySessions detaches sessions of the user who has lost the subscription while the topic
+// was not loaded at the master, or all sessions if uid is zero. The session skipSid is not notified:
+// it gets a reply to its request.
+func (t *Topic) evictProxySessions(uid types.Uid, skipSid string, killTimer *time.Timer) {
+	now := types.TimeNow()
+	for sess := range t.sessions {
+		pssd, removed := t.remSession(sess, uid)
+		if !removed {
+			continue
+		}
+		sess.detachSession(t.name)
+		if sess.sid != skipSid {
+			msg := NoErrEvicted("", topicNameForUser(t.name, pssd.uid, pssd.isChanSub), now)
+			msg.Ctrl.Params = map[string]any{"unsub": true}
+			sess.queueOut(msg)
+		}
+	}
+	if len(t.sessions) == 0 {
+		// Unload the proxy, otherwise it may outlive the master topic.
+		killTimer.Reset(idleProxyTopicTimeout)
 	}
 }
 

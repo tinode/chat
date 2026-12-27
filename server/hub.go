@@ -506,6 +506,13 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 				return nil
 			}
 
+			// The requester's node may still have sessions attached to a proxy of this topic: the reply
+			// tells it to detach those of user `uid`, or all of them if the topic is gone (zero uid).
+			evictReply := func(resp *ServerComMessage, uid types.Uid) {
+				resp.evict, resp.uid = true, uid
+				sess.queueOut(resp)
+			}
+
 			// Is user a channel subscriber? Use chnABC instead of grpABC and get only this user's subscription.
 			var opts *types.QueryOpt
 			if types.IsChannel(msg.Original) {
@@ -526,7 +533,12 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 					// No subscribers: delete.
 					store.Topics.Delete(topic, false, true)
 				}
-				sess.queueOut(InfoNoActionReply(msg, now))
+				var uid types.Uid
+				if opts != nil {
+					// Only the channel reader's own subscription was queried.
+					uid = asUid
+				}
+				evictReply(InfoNoActionReply(msg, now), uid)
 				return nil
 			}
 
@@ -542,10 +554,12 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 
 			if sub == nil {
 				// If user has no subscription, tell him all is fine
-				sess.queueOut(InfoNoActionReply(msg, now))
+				evictReply(InfoNoActionReply(msg, now), asUid)
 				return nil
 			}
 
+			// Whose sessions lose access: the requester's, unless the whole topic is deleted.
+			evictUid := asUid
 			if !(sub.ModeGiven & sub.ModeWant).IsOwner() {
 				// Case 1.2.2.1 Not the owner, but possibly last subscription in a P2P topic.
 
@@ -558,11 +572,12 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 					}
 					// Inform plugin that the topic was deleted.
 					pluginTopic(&Topic{name: topic}, plgActDel)
+					evictUid = types.ZeroUid
 				} else if err := store.Subs.Delete(topic, asUid); err != nil {
 					// Not P2P or more than 1 subscription left.
 					// Delete user's own subscription only
 					if err == types.ErrNotFound {
-						sess.queueOut(InfoNoActionReply(msg, now))
+						evictReply(InfoNoActionReply(msg, now), asUid)
 						err = nil
 					} else {
 						sess.queueOut(ErrUnknownReply(msg, now))
@@ -602,9 +617,10 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 
 				// Inform plugin that the topic was deleted.
 				pluginTopic(&Topic{name: topic}, plgActDel)
+				evictUid = types.ZeroUid
 			}
 
-			sess.queueOut(NoErrReply(msg, now))
+			evictReply(NoErrReply(msg, now), evictUid)
 		}
 	} else {
 		// Case 2: just unregister.
