@@ -312,3 +312,60 @@ func TestTopicTerminationNotifiesProxy(t *testing.T) {
 		t.Fatal("unexpected reply to a pending request", code)
 	}
 }
+
+func TestHubShutdownWhileTopicIsLoading(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		ctrl := gomock.NewController(t)
+		topics := mock_store.NewMockTopicsPersistenceInterface(ctrl)
+		store.Topics = topics
+		globals.shuttingDown = true
+
+		hub := &Hub{topics: &sync.Map{}, shutdown: make(chan chan<- bool)}
+		topic := &Topic{
+			name:        "sys",
+			xoriginal:   "sys",
+			perUser:     make(map[types.Uid]perUserData),
+			exit:        make(chan *shutDown, 1),
+			done:        make(chan struct{}),
+			initialized: make(chan struct{}),
+		}
+		topic.markPaused(true)
+		hub.topicPut(topic.name, topic)
+
+		loaded := make(chan struct{})
+		topics.EXPECT().Get("sys").DoAndReturn(func(string) (*types.Topic, error) {
+			<-loaded
+			if failed {
+				return nil, nil
+			}
+			return &types.Topic{}, nil
+		})
+		if !failed {
+			topics.EXPECT().GetSubs("sys", nil).Return(nil, nil)
+		}
+
+		go hub.run()
+		go topicInit(topic, &ClientComMessage{RcptTo: "sys", Original: "sys"}, hub)
+
+		hubdone := make(chan bool, 1)
+		hub.shutdown <- hubdone
+		// Finish loading only after the hub has asked the topic to exit.
+		for deadline := time.Now().Add(time.Second); len(topic.exit) == 0; {
+			if time.Now().After(deadline) {
+				t.Fatal("topic was not asked to exit")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(loaded)
+
+		select {
+		case <-hubdone:
+		case <-time.After(time.Second):
+			t.Fatalf("hub shutdown hangs (failed=%v)", failed)
+		}
+		<-topic.initialized
+
+		globals.shuttingDown = false
+		store.Topics = nil
+	}
+}

@@ -96,10 +96,6 @@ func topicInit(t *Topic, join *ClientComMessage, h *Hub) {
 				msg.sess.queueOut(ErrLockedReply(msg, timestamp))
 			}
 		}
-		if len(t.exit) > 0 {
-			msg := <-t.exit
-			msg.done <- true
-		}
 		close(t.done)
 
 		return

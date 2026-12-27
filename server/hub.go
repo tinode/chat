@@ -338,19 +338,21 @@ func (h *Hub) run() {
 
 		case hubdone := <-h.shutdown:
 			// start cleanup process
-			topicsdone := make(chan bool)
-			topicCount := 0
-			h.topics.Range(func(_, topic any) bool {
-				topic.(*Topic).exit <- &shutDown{done: topicsdone}
-				topicCount++
+			var topics []*Topic
+			h.topics.Range(func(_, t any) bool {
+				topic := t.(*Topic)
+				topic.exit <- &shutDown{}
+				topics = append(topics, topic)
 				return true
 			})
 
-			for range topicCount {
-				<-topicsdone
+			// Wait for `done` rather than for a reply: a topic which is still loading may
+			// terminate without reading the exit request.
+			for _, topic := range topics {
+				<-topic.done
 			}
 
-			logs.Info.Printf("Hub shutdown completed with %d topics", topicCount)
+			logs.Info.Printf("Hub shutdown completed with %d topics", len(topics))
 
 			// let the main goroutine know we are done with the cleanup
 			hubdone <- true
