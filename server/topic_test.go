@@ -1468,6 +1468,43 @@ func TestFndPublicDoesNotModifySharedMap(t *testing.T) {
 	}
 }
 
+func TestReplyGetDescFndReturnsOwnQueryOnly(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 3, types.TopicCatFnd, "fnd-test", true)
+	defer helper.tearDown()
+
+	// The last session has no query.
+	queries := []string{"one", "two", ""}
+	for i, query := range queries {
+		if query != "" {
+			helper.topic.fndSetPublic(helper.sessions[i], query)
+		}
+	}
+	for _, sess := range helper.sessions {
+		if err := helper.topic.replyGetDesc(sess, helper.uids[0], false, nil, &ClientComMessage{Original: "fnd"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	helper.finish()
+
+	for i, query := range queries {
+		if len(helper.results[i].messages) != 1 {
+			t.Fatalf("session %d: expected 1 response, got %d", i, len(helper.results[i].messages))
+		}
+		resp := helper.results[i].messages[0].(*ServerComMessage)
+		if resp.Meta == nil || resp.Meta.Desc == nil {
+			t.Fatalf("session %d: expected {meta desc}", i)
+		}
+		var expected any
+		if query != "" {
+			expected = query
+		}
+		if got := resp.Meta.Desc.Public; !reflect.DeepEqual(got, expected) {
+			t.Errorf("session %d: public expected %v, got %v", i, expected, got)
+		}
+	}
+}
+
 func TestReplyGetDescInvalidOpts(t *testing.T) {
 	numUsers := 1
 	helper := TopicTestHelper{}

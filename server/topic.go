@@ -2257,7 +2257,12 @@ func (t *Topic) replyGetDesc(sess *Session, asUid types.Uid, _ bool, opts *MsgGe
 	}
 
 	if ifUpdated {
-		if t.public != nil || t.trusted != nil {
+		if t.cat == types.TopicCatFnd {
+			// t.public holds the queries of all sessions: report only the caller's own.
+			if query := t.fndGetPublic(sess); query != "" {
+				desc.Public = query
+			}
+		} else if t.public != nil || t.trusted != nil {
 			// Not a p2p topic.
 			desc.Public = t.public
 			desc.Trusted = t.trusted
