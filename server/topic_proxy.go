@@ -212,6 +212,8 @@ func (t *Topic) proxyMasterResponse(msg *ClusterResp, killTimer *time.Timer) {
 	if msg.OrigSid == "*" {
 		// It is a broadcast.
 		switch {
+		case msg.Evict:
+			t.evictProxySessions(msg.EvictUid, msg.SrvMsg.SkipSid, killTimer)
 		case msg.SrvMsg.Pres != nil || msg.SrvMsg.Data != nil || msg.SrvMsg.Info != nil:
 			// Regular broadcast.
 			t.handleProxyBroadcast(msg.SrvMsg)
@@ -319,8 +321,8 @@ func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage, killTimer *time.Timer)
 	}
 }
 
-// evictProxySessions detaches sessions of the user who has lost the subscription while the topic
-// was not loaded at the master, or all sessions if uid is zero. The session skipSid is not notified:
+// evictProxySessions detaches sessions of the user who lost the subscription,
+// or all sessions if uid is zero. The session skipSid is not notified:
 // it gets a reply to its request.
 func (t *Topic) evictProxySessions(uid types.Uid, skipSid string, killTimer *time.Timer) {
 	now := types.TimeNow()

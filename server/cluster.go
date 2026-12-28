@@ -235,8 +235,7 @@ type ClusterResp struct {
 	// Original request type.
 	OrigReqType ProxyReqType
 
-	// The request ended a subscription while the topic was not loaded at the master:
-	// the proxy must detach the affected sessions.
+	// The proxy must detach the affected sessions, on a reply or a broadcast.
 	Evict bool
 	// User whose sessions are to be detached. Zero: all sessions, the topic is gone.
 	EvictUid types.Uid
@@ -615,6 +614,9 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 			}
 		} else if msg.CliMsg.Del != nil && msg.CliMsg.MetaWhat == constMsgDelTopic {
 			unregUnloadedTopic(msg.CliMsg, sess)
+		} else if msg.CliMsg.Del != nil && msg.CliMsg.MetaWhat == constMsgDelSub {
+			// Removing another user requires an attached admin on a loaded topic.
+			sess.queueOut(ErrAttachFirst(msg.CliMsg, types.TimeNow()))
 		} else {
 			logs.Warn.Println("cluster: meta request for unknown topic", msg.RcptTo)
 		}
@@ -1238,15 +1240,15 @@ func (sess *Session) clusterWriteLoop(forTopic string) {
 			}
 			srvMsg := msg.(*ServerComMessage)
 			response := &ClusterResp{SrvMsg: srvMsg}
+			if srvMsg.evict {
+				response.Evict, response.EvictUid = true, srvMsg.uid
+			}
 			if srvMsg.sess == nil {
 				response.OrigSid = "*"
 			} else {
 				response.OrigReqType = srvMsg.sess.proxyReq
 				response.OrigSid = srvMsg.sess.sid
 				srvMsg.AsUser = srvMsg.sess.uid.UserId()
-				if srvMsg.evict {
-					response.Evict, response.EvictUid = true, srvMsg.uid
-				}
 
 				switch srvMsg.sess.proxyReq {
 				case ProxyReqJoin, ProxyReqLeave, ProxyReqMeta, ProxyReqBgSession, ProxyReqMeUserAgent, ProxyReqCall:

@@ -658,7 +658,11 @@ func (t *Topic) handleTopicTermination(sd *shutDown) {
 	for s, pssd := range t.sessions {
 		if sd.reason == StopDeleted {
 			var evicted []types.Uid
-			if s.isMultiplex() {
+			if s.isMultiplex() && t.cat == types.TopicCatGrp {
+				// Only the proxy knows all attached sessions, including background
+				// users and channel readers. A zero eviction uid detaches them all.
+				s.queueOut(&ServerComMessage{evict: true, SkipSid: sd.skipSid})
+			} else if s.isMultiplex() {
 				// The proxy topic cannot tell that the master is gone.
 				evicted = pssd.muids
 				if t.cat == types.TopicCatP2P {
