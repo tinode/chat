@@ -20,14 +20,11 @@ import (
 	"github.com/tinode/chat/server/store/types"
 )
 
-// TestAttachmentLinksIntegration resets the database in the explicitly supplied
-// store configuration. Run once per adapter, using its build tag:
-// TINODE_ATTACHMENT_TEST_CONFIG=/path/to/isolated-store.json go test -tags postgres ./server/db -run TestAttachmentLinksIntegration -v
-// The JSON uses the store_config format (use_adapter, uid_key, adapters).
-func TestAttachmentLinksIntegration(t *testing.T) {
-	path := os.Getenv("TINODE_ATTACHMENT_TEST_CONFIG")
+func openIntegrationStore(t *testing.T, env string) {
+	t.Helper()
+	path := os.Getenv(env)
 	if path == "" {
-		t.Skip("set TINODE_ATTACHMENT_TEST_CONFIG to an isolated store configuration; its database will be reset")
+		t.Skip("set " + env + " to an isolated store configuration; its database will be reset")
 	}
 	conf, err := os.ReadFile(path)
 	if err != nil {
@@ -46,6 +43,14 @@ func TestAttachmentLinksIntegration(t *testing.T) {
 	if err := store.Store.Open(1, json.RawMessage(conf)); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestAttachmentLinksIntegration resets the database in the explicitly supplied
+// store configuration. Run once per adapter, using its build tag:
+// TINODE_ATTACHMENT_TEST_CONFIG=/path/to/isolated-store.json go test -tags postgres ./server/db -run TestAttachmentLinksIntegration -v
+// The JSON uses the store_config format (use_adapter, uid_key, adapters).
+func TestAttachmentLinksIntegration(t *testing.T) {
+	openIntegrationStore(t, "TINODE_ATTACHMENT_TEST_CONFIG")
 	mediaConf, _ := json.Marshal(map[string]string{"upload_dir": t.TempDir()})
 	if err := store.Store.UseMediaHandler("fs", string(mediaConf)); err != nil {
 		t.Fatal(err)

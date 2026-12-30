@@ -1255,17 +1255,43 @@ func TestUserDelete(t *testing.T) {
 		t.Error("User soft delete failed", state)
 	}
 
-	err = adp.UserDelete(types.ParseUserId("usr"+testData.Users[1].Id), true)
+	// Hard-delete a group owner with another user's subscription.
+	owner := testData.Users[1]
+	group := types.Topic{Owner: owner.Id, TouchedAt: types.TimeNow()}
+	group.Id = "grpDeleteOwner"
+	group.InitTimes()
+	if err := adp.TopicCreate(&group); err != nil {
+		t.Fatal(err)
+	}
+	sub := types.Subscription{
+		Topic: group.Id, User: testData.Users[2].Id,
+		ModeGiven: types.ModeRead, ModeWant: types.ModeRead,
+	}
+	sub.InitTimes()
+	if err := adp.TopicShare(group.Id, []*types.Subscription{&sub}); err != nil {
+		t.Fatal(err)
+	}
+
+	err = adp.UserDelete(types.ParseUid(owner.Id), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var count int
-	err = db.QueryRow("SELECT COUNT(*) FROM users WHERE id=?", testData.Users[1].Id).Scan(&count)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Error("User hard delete failed")
+	for _, check := range []struct {
+		query string
+		arg   any
+	}{
+		{"SELECT COUNT(*) FROM users WHERE id=?", decodeUid(owner.Id)},
+		{"SELECT COUNT(*) FROM auth WHERE userid=?", decodeUid(owner.Id)},
+		{"SELECT COUNT(*) FROM topics WHERE name=?", group.Id},
+		{"SELECT COUNT(*) FROM subscriptions WHERE topic=?", group.Id},
+	} {
+		var count int
+		if err := db.QueryRow(check.query, check.arg).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Errorf("%s returned %d after owner deletion", check.query, count)
+		}
 	}
 }
 

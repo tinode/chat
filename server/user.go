@@ -583,7 +583,7 @@ func changeUserState(s *Session, uid types.Uid, user *types.User, msg *ClientCom
 }
 
 // Request to delete a user:
-// 1. Disable user's login
+// 1. Consult authenticators that may refuse deletion.
 // 2. Terminate all user's sessions except the current session.
 // 3. Stop all active topics
 // 4. Notify other subscribers that topics are being deleted.
@@ -617,11 +617,16 @@ func replyDelUser(s *Session, msg *ClientComMessage) {
 		return
 	}
 
-	// Disable all authenticators
+	// Give external authenticators a chance to refuse deletion.
 	authnames := store.Store.GetAuthNames()
 	for _, name := range authnames {
 		hdl := store.Store.GetLogicalAuthHandler(name)
 		if !hdl.IsInitialized() {
+			continue
+		}
+		// Hard deletion removes basic auth records in the database with the user.
+		// Deleting them here would lock the user out if the transaction rolls back.
+		if msg.Del.Hard && hdl.GetRealName() == "basic" {
 			continue
 		}
 		if err := hdl.DelRecords(uid); err != nil {
