@@ -2404,7 +2404,7 @@ func (t *Topic) replySetDesc(sess *Session, asUid types.Uid, asChan bool,
 		return
 	}
 
-	// DefaultAccess and/or Public have chanegd
+	// Public and/or Trusted have changed
 	var sendCommon bool
 	// Private has changed
 	var sendPriv bool
@@ -2525,7 +2525,8 @@ func (t *Topic) replySetDesc(sess *Session, asUid types.Uid, asChan bool,
 		t.perUser[asUid] = pud
 	}
 
-	if sendCommon || sendPriv {
+	_, sendAccess := core["Access"]
+	if sendCommon || sendPriv || sendAccess {
 		// t.public/t.trusted, t.accessAuth/Anon have changed, make an announcement
 		if sendCommon {
 			if t.cat == types.TopicCatMe {
@@ -2536,7 +2537,18 @@ func (t *Topic) replySetDesc(sess *Session, asUid types.Uid, asChan bool,
 				filter := &presFilters{excludeUser: asUid.UserId(), filterIn: types.ModeJoin}
 				t.presSubsOffline("upd", nilPresParams, filter, filter, sess.sid, false)
 			}
-
+		} else if sendAccess && t.cat == types.TopicCatGrp {
+			// Only the default access has changed. It is visible to sharers only: notify them,
+			// except the user who made the change and blocked users.
+			// The filters of presSubsOffline can't be used here: they pass "upd" to all joiners.
+			for uid, other := range t.perUser {
+				otherMode := other.modeGiven & other.modeWant
+				if uid != asUid && !other.deleted && otherMode.IsJoiner() && otherMode.IsSharer() {
+					t.presSingleUserOffline(uid, otherMode, "upd", nilPresParams, sess.sid, false)
+				}
+			}
+		}
+		if sendCommon || sendAccess {
 			t.updated = now
 		}
 		// Notify user's other sessions.
