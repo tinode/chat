@@ -2888,6 +2888,68 @@ func TestHandleMetaSetDescMePublicPrivate(t *testing.T) {
 	}
 }
 
+// User 0 is the owner, user 1 can share, user 2 cannot share, user 3 can share but is banned (no J).
+func TestReplySetDescGrpDefaultAccessNotifies(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 4, types.TopicCatGrp, "grpTest", true)
+	defer helper.tearDown()
+	for i, mode := range map[int]types.AccessMode{
+		2: types.ModeCFull &^ (types.ModeOwner | types.ModeApprove | types.ModeShare),
+		3: types.ModeCFull &^ (types.ModeOwner | types.ModeJoin),
+	} {
+		pud := helper.topic.perUser[helper.uids[i]]
+		pud.modeGiven = mode
+		helper.topic.perUser[helper.uids[i]] = pud
+	}
+	before := helper.topic.updated
+	helper.tt.EXPECT().Update("grpTest", gomock.Any()).Return(nil)
+	msg := &ClientComMessage{Original: "grpTest", Set: &MsgClientSet{MsgSetQuery: MsgSetQuery{
+		Desc: &MsgSetDesc{DefaultAcs: &MsgDefaultAcsMode{Auth: "RWP", Anon: "N"}}}}}
+	if err := helper.topic.replySetDesc(helper.sessions[0], helper.uids[0], false, auth.LevelAuth, msg); err != nil {
+		t.Fatal(err)
+	}
+	helper.finish()
+	for i, want := range []int{1, 1, 0, 0} {
+		messages := helper.hubMessages[helper.uids[i].UserId()]
+		if len(messages) != want {
+			t.Errorf("user %d: notifications expected %d, got %d", i, want, len(messages))
+		}
+		for _, m := range messages {
+			if m.Pres == nil || m.Pres.What != "upd" || m.Pres.Topic != "me" || m.Pres.Src != "grpTest" {
+				t.Errorf("user %d: unexpected notification %+v", i, m.Pres)
+			}
+			if m.SkipSid != helper.sessions[0].sid {
+				t.Errorf("user %d: SkipSid expected %s, got %s", i, helper.sessions[0].sid, m.SkipSid)
+			}
+		}
+	}
+	if !helper.topic.updated.After(before) {
+		t.Error("topic.updated was not changed")
+	}
+}
+
+func TestReplySetDescMeDefaultAccessNotifies(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 1, types.TopicCatMe, "usrTest", true)
+	defer helper.tearDown()
+	uid := helper.uids[0]
+	helper.topic.name = uid.UserId()
+	helper.uu.EXPECT().Update(uid, gomock.Any()).Return(nil)
+	msg := &ClientComMessage{Original: "me", Set: &MsgClientSet{MsgSetQuery: MsgSetQuery{
+		Desc: &MsgSetDesc{DefaultAcs: &MsgDefaultAcsMode{Auth: "JRW", Anon: "N"}}}}}
+	if err := helper.topic.replySetDesc(helper.sessions[0], uid, false, auth.LevelAuth, msg); err != nil {
+		t.Fatal(err)
+	}
+	helper.finish()
+	messages := helper.hubMessages[uid.UserId()]
+	if len(helper.hubMessages) != 1 || len(messages) != 1 {
+		t.Fatalf("own sessions: notifications expected 1, got %d", len(messages))
+	}
+	if m := messages[0]; m.Pres == nil || m.Pres.What != "upd" || m.SkipSid != helper.sessions[0].sid {
+		t.Errorf("unexpected notification %+v, SkipSid %s", m.Pres, m.SkipSid)
+	}
+}
+
 func TestHandleSessionUpdateSessToForeground(t *testing.T) {
 	topicName := "usrMe"
 	numUsers := 1
