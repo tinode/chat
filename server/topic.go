@@ -2538,15 +2538,7 @@ func (t *Topic) replySetDesc(sess *Session, asUid types.Uid, asChan bool,
 				t.presSubsOffline("upd", nilPresParams, filter, filter, sess.sid, false)
 			}
 		} else if sendAccess && t.cat == types.TopicCatGrp {
-			// Only the default access has changed. It is visible to sharers only: notify them,
-			// except the user who made the change and blocked users.
-			// The filters of presSubsOffline can't be used here: they pass "upd" to all joiners.
-			for uid, other := range t.perUser {
-				otherMode := other.modeGiven & other.modeWant
-				if uid != asUid && !other.deleted && otherMode.IsJoiner() && otherMode.IsSharer() {
-					t.presSingleUserOffline(uid, otherMode, "upd", nilPresParams, sess.sid, false)
-				}
-			}
+			t.presPubDefaultAccess(asUid, sess.sid)
 		}
 		if sendCommon || sendAccess {
 			t.updated = now
