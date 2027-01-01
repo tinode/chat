@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -126,16 +127,14 @@ func TestGrpcFilesDelegateEmptySecretToAuthenticator(t *testing.T) {
 }
 
 func TestFileAuthenticationWithoutSchemeUsesSession(t *testing.T) {
-	oldSessions, oldUsers := globals.sessionStore, store.Users
-	t.Cleanup(func() { globals.sessionStore, store.Users = oldSessions, oldUsers })
+	ss := newLPTestStore(t)
+	sess, _ := ss.NewSession(httptest.NewRecorder(), "internal")
 	uid := types.Uid(123)
-	users := mock_store.NewMockUsersPersistenceInterface(gomock.NewController(t))
-	users.EXPECT().Get(uid).Return(&types.User{State: types.StateOK}, nil).AnyTimes()
-	store.Users = users
-	globals.sessionStore = &SessionStore{sessCache: map[string]*Session{
-		"known-session": {uid: uid, authLvl: auth.LevelAuth, proto: WEBSOCK},
-	}}
-	got, challenge, err := authFileRequest("", "ignored-not-base64!", "known-session", "")
+	sess.uid, sess.authLvl = uid, auth.LevelAuth
+	if got, _, _ := authFileRequest("", "", sess.sid, ""); !got.IsZero() {
+		t.Fatal("internal session ID accepted for file authentication")
+	}
+	got, challenge, err := authFileRequest("", "ignored-not-base64!", sess.lpToken, "")
 	if err != nil || challenge != nil || got != uid {
 		t.Fatalf("valid session fallback rejected: uid=%v challenge=%q err=%v", got, challenge, err)
 	}

@@ -46,7 +46,7 @@ func largeFileServeHTTP(wrt http.ResponseWriter, req *http.Request) {
 		wrt.WriteHeader(msg.Ctrl.Code)
 		enc.Encode(msg)
 		if err != nil {
-			logs.Warn.Println("media serve:", req.URL.String(), err)
+			logs.Warn.Println("media serve:", req.URL.Path, err)
 		}
 	}
 
@@ -666,7 +666,7 @@ func authFileRequest(authMethod, secret, sid, remoteAddr string) (types.Uid, []b
 		}
 	} else {
 		// Find the session, make sure it's appropriately authenticated.
-		sess := globals.sessionStore.Get(sid)
+		sess := globals.sessionStore.GetLP(sid)
 		if sess != nil {
 			uid = sess.uid
 		}

@@ -69,6 +69,9 @@ type Session struct {
 	// Websocket. Set only for websocket sessions.
 	ws *websocket.Conn
 
+	// Secret token returned to long polling clients. Never log it.
+	lpToken string
+
 	// Pointer to session's record in sessionStore. Set only for Long Poll sessions.
 	lpTracker *list.Element
 

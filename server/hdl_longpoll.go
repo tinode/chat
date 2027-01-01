@@ -173,7 +173,7 @@ func serveLongPoll(wrt http.ResponseWriter, req *http.Request) {
 		wrt.WriteHeader(http.StatusCreated)
 		pkt := NoErrCreated(req.FormValue("id"), "", now)
 		pkt.Ctrl.Params = map[string]string{
-			"sid": sess.sid,
+			"sid": sess.lpToken,
 		}
 		enc.Encode(pkt)
 
@@ -181,9 +181,9 @@ func serveLongPoll(wrt http.ResponseWriter, req *http.Request) {
 	}
 
 	// Existing session
-	sess = globals.sessionStore.Get(sid)
+	sess = globals.sessionStore.GetLP(sid)
 	if sess == nil {
-		logs.Warn.Println("longPoll: invalid or expired session id", sid)
+		logs.Warn.Println("longPoll: invalid or expired session id")
 		wrt.WriteHeader(http.StatusForbidden)
 		enc.Encode(ErrSessionNotFound(now))
 		return
@@ -191,7 +191,7 @@ func serveLongPoll(wrt http.ResponseWriter, req *http.Request) {
 
 	if addr := getRemoteAddr(req); sess.remoteAddr != addr {
 		sess.remoteAddr = addr
-		logs.Warn.Println("longPoll: remote address changed", sid, addr)
+		logs.Warn.Println("longPoll: remote address changed", sess.sid, addr)
 	}
 
 	if req.ContentLength != 0 {
