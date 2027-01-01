@@ -16,6 +16,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/tinode/chat/pbx"
+	"github.com/tinode/chat/server/auth"
 	"github.com/tinode/chat/server/logs"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
@@ -61,7 +62,8 @@ func (w *boundedWaitGroup) Wait() {
 // SessionStore holds live sessions. Long polling sessions are stored in a linked list with
 // most recent sessions on top. In addition all sessions are stored in a map indexed by session ID.
 type SessionStore struct {
-	lock sync.Mutex
+	lock      sync.Mutex
+	evictions uint64
 
 	// Support for long polling sessions: a list of sessions sorted by last access time.
 	// Needed for cleaning abandoned sessions.
@@ -181,6 +183,9 @@ func (ss *SessionStore) Delete(s *Session) {
 	ss.lock.Lock()
 	defer ss.lock.Unlock()
 
+	if ss.sessCache[s.sid] != s {
+		return
+	}
 	delete(ss.sessCache, s.sid)
 	if s.proto == LPOLL {
 		ss.lru.Remove(s.lpTracker)
@@ -219,10 +224,32 @@ func (ss *SessionStore) Shutdown() {
 	logs.Info.Println("SessionStore shut down, sessions terminated:", len(ss.sessCache))
 }
 
+// admitLogin publishes the authenticated identity under the same lock as eviction.
+// If an eviction overlapped the database reads, repeat them outside the lock.
+func (ss *SessionStore) admitLogin(s *Session, rec *auth.Rec) error {
+	ss.lock.Lock()
+	for {
+		before := ss.evictions
+		ss.lock.Unlock()
+
+		if err := checkLoginState(rec.Uid); err != nil {
+			return err
+		}
+
+		ss.lock.Lock()
+		if before == ss.evictions {
+			s.uid, s.authLvl = rec.Uid, rec.AuthLevel
+			ss.lock.Unlock()
+			return nil
+		}
+	}
+}
+
 // EvictUser terminates all sessions of a given user.
 func (ss *SessionStore) EvictUser(uid types.Uid, skipSid string) {
 	ss.lock.Lock()
 	defer ss.lock.Unlock()
+	ss.evictions++
 
 	// FIXME: this probably needs to be optimized. This may take very long time if the node hosts 100000 sessions.
 	evicted := NoErrEvicted("", "", types.TimeNow())

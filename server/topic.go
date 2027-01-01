@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,7 @@ type Topic struct {
 
 	// Name of the master node for this topic if isProxy is true.
 	masterNode string
+	proxyGone  sync.Once
 
 	// Time when the topic was first created.
 	created time.Time
@@ -3632,19 +3634,24 @@ func (t *Topic) replyLeaveUnsub(sess *Session, msg *ClientComMessage, asUid type
 	}
 
 	pud := t.perUser[asUid]
-	// Delete user's subscription from the database; msg could be nil, so cannot use msg.Original.
-	if pud.isChan {
-		// Handle channel reader.
-		err = store.Subs.Delete(types.GrpToChn(t.name), asUid)
-	} else {
-		// Handle subscriber.
-		err = store.Subs.Delete(t.name, asUid)
+	// A newly loaded master does not cache unattached channel readers.
+	if !msg.init {
+		asChan = pud.isChan
 	}
-
+	name := t.name
+	if asChan {
+		name = types.GrpToChn(name)
+	}
+	// The requester's proxy may still have sessions unknown to this master.
+	reply := func(resp *ServerComMessage) {
+		resp.evict, resp.uid = true, asUid
+		sess.queueOut(resp)
+	}
+	err = store.Subs.Delete(name, asUid)
 	if err != nil {
 		if msg.init {
 			if err == types.ErrNotFound {
-				sess.queueOut(InfoNoActionReply(msg, now))
+				reply(InfoNoActionReply(msg, now))
 				err = nil
 			} else {
 				sess.queueOut(ErrUnknownReply(msg, now))
@@ -3654,7 +3661,7 @@ func (t *Topic) replyLeaveUnsub(sess *Session, msg *ClientComMessage, asUid type
 	}
 
 	if msg.init {
-		sess.queueOut(NoErrReply(msg, now))
+		reply(NoErrReply(msg, now))
 	}
 
 	var oldWant types.AccessMode

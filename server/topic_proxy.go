@@ -14,6 +14,14 @@ import (
 	"github.com/tinode/chat/server/store/types"
 )
 
+func (t *Topic) notifyProxyGone() {
+	t.proxyGone.Do(func() {
+		if err := globals.cluster.topicProxyGone(t.name); err != nil {
+			logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
+		}
+	})
+}
+
 func (t *Topic) runProxy(hub *Hub) {
 	defer close(t.done)
 
@@ -98,13 +106,9 @@ func (t *Topic) runProxy(hub *Hub) {
 		case request := <-t.userDelete:
 			if t.handleUserDelete(hub, request) {
 				for s := range t.sessions {
-					s.detachSession(t.name)
+					s.delSub(t.name)
 				}
 				t.rejectPending()
-
-				if err := globals.cluster.topicProxyGone(t.name); err != nil {
-					logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
-				}
 
 				if request.done != nil {
 					request.done <- true
@@ -116,14 +120,12 @@ func (t *Topic) runProxy(hub *Hub) {
 			t.proxyMasterResponse(msg, killTimer)
 
 		case sd := <-t.exit:
-			// Must be queued before the sessions learn that they have to subscribe again.
-			if err := globals.cluster.topicProxyGone(t.name); err != nil {
-				logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
-			}
+			// Shutdown may bypass hub.topicDel.
+			t.notifyProxyGone()
 
 			// Tell sessions to remove the topic
 			for s, pssd := range t.sessions {
-				s.detachSession(t.name)
+				s.delSub(t.name)
 				if sd.reason == StopRehashing {
 					s.presTermDirect([]string{topicNameForUser(t.name, pssd.uid, pssd.isChanSub)})
 				}
@@ -308,7 +310,7 @@ func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage, killTimer *time.Timer)
 		for sess := range t.sessions {
 			// Proxy topic may only have ordinary sessions. No multiplexing or proxy sessions here.
 			if _, removed := t.remSession(sess, msg.uid); removed {
-				sess.detachSession(t.name)
+				sess.delSub(t.name)
 				if sess.sid != msg.SkipSid {
 					sess.queueOut(msg)
 				}
@@ -331,7 +333,7 @@ func (t *Topic) evictProxySessions(uid types.Uid, skipSid string, killTimer *tim
 		if !removed {
 			continue
 		}
-		sess.detachSession(t.name)
+		sess.delSub(t.name)
 		if sess.sid != skipSid {
 			msg := NoErrEvicted("", topicNameForUser(t.name, pssd.uid, pssd.isChanSub), now)
 			msg.Ctrl.Params = map[string]any{"unsub": true}

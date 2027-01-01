@@ -143,6 +143,13 @@ func TestDispatchUnsupportedVersion(t *testing.T) {
 
 func TestDispatchLogin(t *testing.T) {
 	ctrl := gomock.NewController(t)
+	oldCache, oldUsers, oldSessions := store.PCache, store.Users, globals.sessionStore
+	t.Cleanup(func() { store.PCache, store.Users, globals.sessionStore = oldCache, oldUsers, oldSessions })
+	cache := mock_store.NewMockPersistentCacheInterface(ctrl)
+	users := mock_store.NewMockUsersPersistenceInterface(ctrl)
+	store.PCache, store.Users, globals.sessionStore = cache, users, &SessionStore{}
+	cache.EXPECT().Get(deletionKeyPrefix+types.Uid(1).String()).Return("", types.ErrNotFound)
+	users.EXPECT().Get(types.Uid(1)).Return(&types.User{}, nil)
 	ss := mock_store.NewMockPersistentStorageInterface(ctrl)
 	aa := mock_auth.NewMockAuthHandler(ctrl)
 
@@ -1195,5 +1202,85 @@ func TestDispatchNoMessage(t *testing.T) {
 	}
 	if resp.Ctrl.Code != 400 {
 		t.Errorf("Response code: expected 400, got %d", resp.Ctrl.Code)
+	}
+}
+
+func TestLoginDuringAccountDeletion(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	oldCache, oldUsers := store.PCache, store.Users
+	t.Cleanup(func() { store.PCache, store.Users = oldCache, oldUsers })
+	cache := mock_store.NewMockPersistentCacheInterface(ctrl)
+	users := mock_store.NewMockUsersPersistenceInterface(ctrl)
+	store.PCache, store.Users = cache, users
+
+	rec := &auth.Rec{Uid: 42, AuthLevel: auth.LevelAuth, State: types.StateOK}
+	key := deletionKeyPrefix + rec.Uid.String()
+	s := &Session{sid: "pending"}
+	ss := &SessionStore{sessCache: map[string]*Session{s.sid: s}}
+
+	// Eviction observes an unauthenticated session while its state read is in flight.
+	gomock.InOrder(
+		cache.EXPECT().Get(key).Return("", types.ErrNotFound),
+		users.EXPECT().Get(rec.Uid).DoAndReturn(func(uid types.Uid) (*types.User, error) {
+			ss.EvictUser(uid, "")
+			return &types.User{}, nil
+		}),
+		cache.EXPECT().Get(key).Return("1", nil),
+		cache.EXPECT().Expire(deletionKeyPrefix, gomock.Any()).Return(nil),
+		cache.EXPECT().Get(key).Return("1", nil),
+	)
+	if err := ss.admitLogin(s, rec); err != types.ErrPermissionDenied || !s.uid.IsZero() {
+		t.Fatalf("admitted login during deletion: uid=%v err=%v", s.uid, err)
+	}
+
+	// After commit an authenticator's earlier StateOK must no longer suffice.
+	cache.EXPECT().Get(key).Return("", types.ErrNotFound)
+	users.EXPECT().Get(rec.Uid).Return(nil, nil)
+	if err := ss.admitLogin(s, rec); err != types.ErrUserNotFound || !s.uid.IsZero() {
+		t.Fatalf("admitted deleted account: uid=%v err=%v", s.uid, err)
+	}
+}
+
+func TestHardDeleteRollbackAllowsLogin(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	oldCache, oldUsers, oldStore := store.PCache, store.Users, store.Store
+	oldSessions, oldHub, oldCluster, oldUpdates := globals.sessionStore, globals.hub, globals.cluster, globals.usersUpdate
+	t.Cleanup(func() {
+		store.PCache, store.Users, store.Store = oldCache, oldUsers, oldStore
+		globals.sessionStore, globals.hub, globals.cluster, globals.usersUpdate = oldSessions, oldHub, oldCluster, oldUpdates
+	})
+	cache := mock_store.NewMockPersistentCacheInterface(ctrl)
+	users := mock_store.NewMockUsersPersistenceInterface(ctrl)
+	storage := mock_store.NewMockPersistentStorageInterface(ctrl)
+	store.PCache, store.Users, store.Store = cache, users, storage
+	globals.sessionStore, globals.cluster, globals.usersUpdate = &SessionStore{}, nil, nil
+	h := &Hub{unreg: make(chan *topicUnreg)}
+	globals.hub = h
+	go func() { req := <-h.unreg; req.done <- true }()
+
+	s := unregTestSession("requester")
+	s.uid, s.authLvl = 42, auth.LevelRoot
+	key := deletionKeyPrefix + s.uid.String()
+	basic := mock_auth.NewMockAuthHandler(ctrl)
+	gomock.InOrder(
+		cache.EXPECT().Upsert(key, "1", true).Return(nil),
+		storage.EXPECT().GetAuthNames().Return([]string{"basic"}),
+		storage.EXPECT().GetLogicalAuthHandler("basic").Return(basic),
+		basic.EXPECT().IsInitialized().Return(true),
+		basic.EXPECT().GetRealName().Return("basic"),
+		users.EXPECT().GetSubs(s.uid).Return(nil, nil),
+		users.EXPECT().GetOwnTopics(s.uid).Return(nil, nil),
+		users.EXPECT().Delete(s.uid, true).Return(types.ErrInternal),
+		cache.EXPECT().Delete(key).Return(nil),
+		cache.EXPECT().Get(key).Return("", types.ErrNotFound),
+		users.EXPECT().Get(s.uid).Return(&types.User{}, nil),
+	)
+	replyDelUser(s, &ClientComMessage{Del: &MsgClientDel{Hard: true}, Timestamp: types.TimeNow()})
+	if msg := unregTestReply(t, s); msg.Ctrl.Code < 500 {
+		t.Fatal("expected a deletion error", msg)
+	}
+	next := &Session{}
+	if err := globals.sessionStore.admitLogin(next, &auth.Rec{Uid: s.uid}); err != nil || next.uid != s.uid {
+		t.Fatalf("login after rollback: uid=%v err=%v", next.uid, err)
 	}
 }

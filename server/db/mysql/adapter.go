@@ -1201,7 +1201,7 @@ func (a *adapter) UserDelete(uid t.Uid, hard bool) error {
 			}
 
 			// Delete subscriptions for all users where the user is the owner of the topic.
-			sql, args, _ := sqlx.In("DELETE FROM subscriptions AS s WHERE topic IN (?)", ownTopics)
+			sql, args, _ := sqlx.In("DELETE FROM subscriptions WHERE topic IN (?)", ownTopics)
 			if _, err = tx.Exec(tx.Rebind(sql), args...); err != nil {
 				return err
 			}

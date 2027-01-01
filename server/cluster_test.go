@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"net/rpc"
+	"sync"
 	"testing"
 
 	"github.com/tinode/chat/server/ringhash"
@@ -51,5 +52,43 @@ func TestClusterUserDeletion(t *testing.T) {
 		if globals.sessionStore.Get(s.sid) != s || len(s.stop) != 0 {
 			t.Errorf("unrelated session %q was affected", s.sid)
 		}
+	}
+}
+
+func TestProxyCleanupBeforeReplacement(t *testing.T) {
+	oldCluster, oldSessions := globals.cluster, globals.sessionStore
+	t.Cleanup(func() { globals.cluster, globals.sessionStore = oldCluster, oldSessions })
+	ring := ringhash.New(clusterHashReplicas, nil)
+	ring.Add("master")
+	node := &ClusterNode{name: "master", p2mSender: make(chan *ClusterReq, 4)}
+	globals.cluster = &Cluster{ring: ring, thisNodeName: "proxy", nodes: map[string]*ClusterNode{"master": node}}
+	h := &Hub{topics: &sync.Map{}}
+	topic := &Topic{name: "grpTest", isProxy: true, exit: make(chan *shutDown, 1), done: make(chan struct{})}
+	h.topicPut(topic.name, topic)
+	// Delay the old proxy's exit handler until after a replacement join is queued.
+	if err := h.topicUnreg(nil, topic.name, nil, nil, StopRehashing); err != nil {
+		t.Fatal(err)
+	}
+	if err := globals.cluster.routeToTopicMaster(ProxyReqJoin, nil, topic.name, nil); err != nil {
+		t.Fatal(err)
+	}
+	topic.runProxy(h)
+	if len(node.p2mSender) != 2 || !(<-node.p2mSender).Gone || (<-node.p2mSender).ReqType != ProxyReqJoin {
+		t.Fatal("expected exactly one cleanup before the replacement join")
+	}
+
+	// Late cleanup by the old writer must preserve the new session with the same ID.
+	old := &Session{sid: "grpTest-proxy", proto: MULTIPLEX, stop: make(chan any, 1)}
+	ss := &SessionStore{sessCache: map[string]*Session{old.sid: old}}
+	globals.sessionStore = ss
+	node.stopMultiplexingSession(old)
+	if ss.Get(old.sid) != nil {
+		t.Fatal("replacement join could reuse the stopped session")
+	}
+	next := &Session{sid: old.sid, proto: MULTIPLEX}
+	ss.sessCache[next.sid] = next
+	ss.Delete(old)
+	if ss.Get(old.sid) != next {
+		t.Fatal("old writer removed the replacement session")
 	}
 }

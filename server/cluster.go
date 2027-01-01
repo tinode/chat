@@ -470,6 +470,8 @@ func (n *ClusterNode) stopMultiplexingSession(msess *Session) {
 	if msess == nil {
 		return
 	}
+	// A following join must create a fresh session even if the old writer is still running.
+	globals.sessionStore.Delete(msess)
 	msess.stopSession(nil)
 	n.lock.Lock()
 	delete(n.msess, msess.sid)

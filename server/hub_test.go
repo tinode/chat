@@ -122,7 +122,7 @@ func TestDeletionRoutingWaitsForGroupInitialization(t *testing.T) {
 }
 
 func unregTestSession(sid string) *Session {
-	return &Session{sid: sid, send: make(chan any, 10), detach: make(chan string, 10)}
+	return &Session{sid: sid, subs: make(map[string]*Subscription), send: make(chan any, 10), detach: make(chan string, 10)}
 }
 
 func unregTestRequest(sess *Session, name string, uid types.Uid) *ClientComMessage {
@@ -511,6 +511,7 @@ func TestRehashUnloadsProxiesWithoutMaster(t *testing.T) {
 	uid := types.Uid(1)
 	proxy := func(name, masterNode string) (*Topic, *Session) {
 		sess := unregTestSession(name)
+		sess.addSub(name, &Subscription{})
 		topic := &Topic{name: name, xoriginal: name, cat: types.TopicCatGrp, isProxy: true, masterNode: masterNode,
 			sessions: map[*Session]perSessionData{sess: {uid: uid}},
 			exit:     make(chan *shutDown, 1), done: make(chan struct{})}
@@ -536,7 +537,7 @@ func TestRehashUnloadsProxiesWithoutMaster(t *testing.T) {
 		if msg := unregTestReply(t, sess); msg.Pres == nil || msg.Pres.What != "term" || msg.Pres.Src != topic.name {
 			t.Fatal("session is not told to subscribe again", topic.name)
 		}
-		if len(sess.detach) != 1 || <-sess.detach != topic.name {
+		if sess.getSub(topic.name) != nil || len(sess.detach) != 0 {
 			t.Fatal("session is still attached", topic.name)
 		}
 		if req := <-nodes[master].p2mSender; !req.Gone || req.RcptTo != topic.name {
@@ -695,6 +696,9 @@ func TestProxyEvictsSessionsOnOfflineDeletion(t *testing.T) {
 			other:     {uid: second, isChanSub: true},
 		},
 	}
+	for sess := range topic.sessions {
+		sess.addSub(topic.name, &Subscription{})
+	}
 	killTimer := time.NewTimer(time.Hour)
 	killTimer.Stop()
 	respond := func(uid types.Uid) {
@@ -712,7 +716,7 @@ func TestProxyEvictsSessionsOnOfflineDeletion(t *testing.T) {
 		if msg.Ctrl.Code != http.StatusResetContent || msg.Ctrl.Topic != name {
 			t.Fatal("incorrect eviction notice", msg.describe())
 		}
-		if len(sess.detach) != 1 {
+		if sess.getSub(topic.name) != nil || len(sess.detach) != 0 {
 			t.Fatal("session was not detached", sess.sid)
 		}
 	}
@@ -723,10 +727,10 @@ func TestProxyEvictsSessionsOnOfflineDeletion(t *testing.T) {
 	if code := unregTestReply(t, requester).Ctrl.Code; code != http.StatusOK || len(requester.send) != 0 {
 		t.Fatal("requester must get only the reply to the request", code)
 	}
-	if len(requester.detach) != 1 {
+	if requester.getSub(topic.name) != nil || len(requester.detach) != 0 {
 		t.Fatal("requester was not detached")
 	}
-	if len(topic.sessions) != 1 || len(other.send) != 0 || len(other.detach) != 0 {
+	if len(topic.sessions) != 1 || len(other.send) != 0 || other.getSub(topic.name) == nil || len(other.detach) != 0 {
 		t.Fatal("unrelated session was affected")
 	}
 
@@ -822,6 +826,7 @@ func TestGroupDeletionEvictsBackgroundProxySessions(t *testing.T) {
 		uid := types.Uid(i + 1)
 		master.addSession(&Session{multi: msess, background: true}, uid, i == 1)
 		proxy.addSession(sess, uid, i == 1)
+		sess.addSub(name, &Subscription{})
 	}
 	master.handleTopicTermination(&shutDown{reason: StopDeleted, skipSid: requester.sid})
 	if len(msess.send) != 1 || len(msess.detach) != 1 {
@@ -847,7 +852,7 @@ func TestGroupDeletionEvictsBackgroundProxySessions(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("missing proxy notification")
 	}
-	if len(proxy.sessions) != 0 || !timer.Stop() || len(requester.detach) != 1 || len(reader.detach) != 1 {
+	if len(proxy.sessions) != 0 || !timer.Stop() || requester.getSub(name) != nil || reader.getSub(name) != nil || len(requester.detach)+len(reader.detach) != 0 {
 		t.Fatal("background sessions were not detached or unload timer was not started")
 	}
 	if len(requester.send) != 0 {
@@ -855,5 +860,31 @@ func TestGroupDeletionEvictsBackgroundProxySessions(t *testing.T) {
 	}
 	if msg := unregTestReply(t, reader); msg.Ctrl.Code != http.StatusResetContent || msg.Ctrl.Topic != "chnTest" {
 		t.Fatal("incorrect channel eviction", msg)
+	}
+}
+
+func TestUnattachedChannelUnsubscribeOnLoadedMaster(t *testing.T) {
+	oldSubs, oldHub := store.Subs, globals.hub
+	t.Cleanup(func() { store.Subs, globals.hub = oldSubs, oldHub })
+	subs := mock_store.NewMockSubsPersistenceInterface(gomock.NewController(t))
+	store.Subs = subs
+	globals.hub = &Hub{routeSrv: make(chan *ServerComMessage, 10)}
+	topic := &Topic{name: "grpTest", xoriginal: "grpTest", cat: types.TopicCatGrp, isChan: true, subCnt: 2}
+	uid := types.Uid(42)
+	multi := unregTestSession("chnTest-node")
+	multi.proto = MULTIPLEX
+	s := &Session{sid: "remote", proto: PROXY, multi: multi}
+	msg := unregTestRequest(s, "chnTest", uid)
+	msg.Del, msg.Leave, msg.RcptTo = nil, &MsgClientLeave{Unsub: true}, topic.name
+	for _, tc := range []struct {
+		err  error
+		code int
+	}{{nil, http.StatusOK}, {types.ErrNotFound, http.StatusNotModified}} {
+		subs.EXPECT().Delete(msg.Original, uid).Return(tc.err)
+		topic.handleLeaveRequest(msg, s)
+		reply := unregTestReply(t, multi)
+		if reply.Ctrl.Code != tc.code || !reply.evict || reply.uid != uid || topic.subCnt != 1 {
+			t.Fatalf("incorrect unsubscribe response: %+v count=%d", reply, topic.subCnt)
+		}
 	}
 }

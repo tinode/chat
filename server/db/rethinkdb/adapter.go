@@ -2040,20 +2040,37 @@ func (a *adapter) subsDelForUser(user t.Uid, hard bool) error {
 
 	forUser := user.String()
 
-	// Get all topics the user is subscribed to. Channels are left as channels.
-	topics, err := a.topicNamesForUser(rdb.DB(a.dbName).Table("subscriptions").
-		GetAllByIndex("User", forUser).Field("Topic"), false)
+	// Cleanup needs the original names, including previously deleted subscriptions.
+	cursor, err := rdb.DB(a.dbName).Table("subscriptions").GetAllByIndex("User", forUser).
+		Pluck("Topic", "DeletedAt").Run(a.conn)
 	if err != nil {
-		logs.Err.Println("subsDelForUser: topicNamesForUser:", err)
+		return err
+	}
+	defer cursor.Close()
+
+	var topics, active []any
+	var sub t.Subscription
+	for cursor.Next(&sub) {
+		topics = append(topics, sub.Topic)
+		if sub.DeletedAt == nil {
+			name := sub.Topic
+			if t.IsChannel(name) {
+				name = t.ChnToGrp(name)
+			}
+			active = append(active, name)
+		}
+		sub = t.Subscription{}
+	}
+	if err = cursor.Err(); err != nil {
 		return err
 	}
 
-	// 1. Decrement SubCnt in topic.
-	if _, err = rdb.DB(a.dbName).Table("topics").GetAll(topics...).
-		Update(map[string]any{"SubCnt": rdb.Row.Field("SubCnt").
-			Default(1).Sub(1)}).
-		RunWrite(a.conn); err != nil {
-		return err
+	if len(active) > 0 {
+		if _, err = rdb.DB(a.dbName).Table("topics").GetAll(active...).
+			Update(map[string]any{"SubCnt": rdb.Row.Field("SubCnt").Default(1).Sub(1)}).
+			RunWrite(a.conn); err != nil {
+			return err
+		}
 	}
 
 	err = a.clearUserDellog(user, topics)
@@ -3000,12 +3017,15 @@ func (a *adapter) PCacheGet(key string) (string, error) {
 		return "", t.ErrNotFound
 	}
 
-	var result map[string]string
+	// Cache entries can also contain a non-string CreatedAt timestamp.
+	var result struct {
+		Value string `json:"value"`
+	}
 	if err = cursor.One(&result); err != nil {
 		return "", err
 	}
 
-	return result["value"], nil
+	return result.Value, nil
 }
 
 // PCacheUpsert creates or updates a persistent cache entry.

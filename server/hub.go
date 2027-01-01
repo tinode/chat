@@ -17,6 +17,7 @@ import (
 
 	"github.com/tinode/chat/server/auth"
 	"github.com/tinode/chat/server/logs"
+	"github.com/tinode/chat/server/push"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
 )
@@ -112,6 +113,10 @@ func (h *Hub) topicPut(name string, t *Topic) {
 }
 
 func (h *Hub) topicDel(name string, expected *Topic) bool {
+	// Queue cleanup before a replacement proxy can send joins to the same master.
+	if expected.isProxy {
+		expected.notifyProxyGone()
+	}
 	if h.topics.CompareAndDelete(name, expected) {
 		h.numTopics.Add(-1)
 		return true
@@ -603,6 +608,10 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 						sess.queueOut(ErrUnknownReply(msg, now))
 					}
 					return err
+				}
+
+				if types.IsChannel(topic) {
+					push.ChannelSub(&push.ChannelReq{Uid: asUid, Channel: topic, Unsub: true})
 				}
 
 				// Notify user's other sessions that the subscription is gone
