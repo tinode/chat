@@ -587,15 +587,33 @@ func changeUserState(s *Session, uid types.Uid, user *types.User, msg *ClientCom
 	return true, err
 }
 
-const deletionKeyPrefix = "deleting:"
+func deletionKey(uid types.Uid) string {
+	// Expire matches prefixes, including SQL LIKE patterns. Use a fixed-width
+	// encoding without wildcards so recovery can only affect this account.
+	return "deleting:" + uid.String32()
+}
 
 // checkLoginState checks the shared deletion marker before reading the account.
 // Once the marker is cleared, a committed deletion is visible in the user table.
-func checkLoginState(uid types.Uid) error {
-	key := deletionKeyPrefix + uid.String()
-	if _, err := store.PCache.Get(key); err == nil {
-		// Recover a marker left behind by a crashed node.
-		if err := store.PCache.Expire(deletionKeyPrefix, time.Now().Add(-time.Hour)); err != nil {
+func (ss *SessionStore) checkLoginState(uid types.Uid) error {
+	key := deletionKey(uid)
+	if owner, err := store.PCache.Get(key); err == nil {
+		// A long-running deletion can outlive the recovery window. Only
+		// recover abandoned markers after checking with the initiating node.
+		cutoff := time.Now().Add(-time.Hour)
+		var active bool
+		if c := globals.cluster; c != nil && owner != c.thisNodeName {
+			node := c.nodes[owner]
+			if node == nil || node.call("Cluster.UserDeletePending", uid, &active) != nil {
+				return types.ErrPermissionDenied
+			}
+		} else {
+			_, active = ss.deleting.Load(uid)
+		}
+		if active {
+			return types.ErrPermissionDenied
+		}
+		if err := store.PCache.Expire(key, cutoff); err != nil {
 			return err
 		}
 		if _, err = store.PCache.Get(key); err == nil {
@@ -649,8 +667,17 @@ func replyDelUser(s *Session, msg *ClientComMessage) {
 	}
 
 	// Serialize deletions and block login on every node until commit or rollback.
-	key := deletionKeyPrefix + uid.String()
-	if err := store.PCache.Upsert(key, "1", true); err != nil {
+	if _, busy := globals.sessionStore.deleting.LoadOrStore(uid, struct{}{}); busy {
+		s.queueOut(ErrLocked(msg.Id, "", msg.Timestamp))
+		return
+	}
+	defer globals.sessionStore.deleting.Delete(uid)
+	var owner string
+	if globals.cluster != nil {
+		owner = globals.cluster.thisNodeName
+	}
+	key := deletionKey(uid)
+	if err := store.PCache.Upsert(key, owner, true); err != nil {
 		if err == types.ErrDuplicate {
 			s.queueOut(ErrLocked(msg.Id, "", msg.Timestamp))
 		} else {

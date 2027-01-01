@@ -6,7 +6,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/tinode/chat/server/ringhash"
+	"github.com/tinode/chat/server/store"
+	"github.com/tinode/chat/server/store/mock_store"
 	"github.com/tinode/chat/server/store/types"
 )
 
@@ -52,6 +55,54 @@ func TestClusterUserDeletion(t *testing.T) {
 		if globals.sessionStore.Get(s.sid) != s || len(s.stop) != 0 {
 			t.Errorf("unrelated session %q was affected", s.sid)
 		}
+	}
+}
+
+func TestClusterDeletionMarkerRecovery(t *testing.T) {
+	oldCluster, oldSessions, oldCache, oldUsers := globals.cluster, globals.sessionStore, store.PCache, store.Users
+	t.Cleanup(func() {
+		globals.cluster, globals.sessionStore, store.PCache, store.Users = oldCluster, oldSessions, oldCache, oldUsers
+	})
+	ctrl := gomock.NewController(t)
+	cache := mock_store.NewMockPersistentCacheInterface(ctrl)
+	users := mock_store.NewMockUsersPersistenceInterface(ctrl)
+	store.PCache, store.Users = cache, users
+
+	// The RPC server sees the deleting node's sessions. The login uses its own store.
+	owner, login := &SessionStore{}, &SessionStore{}
+	globals.sessionStore = owner
+	server := rpc.NewServer()
+	if err := server.Register(&Cluster{}); err != nil {
+		t.Fatal(err)
+	}
+	clientConn, serverConn := net.Pipe()
+	go server.ServeConn(serverConn)
+	node := &ClusterNode{name: "owner", endpoint: rpc.NewClient(clientConn)}
+	defer node.endpoint.Close()
+	globals.cluster = &Cluster{thisNodeName: "login", nodes: map[string]*ClusterNode{node.name: node}}
+
+	uid := types.Uid(42)
+	key := deletionKey(uid)
+	owner.deleting.Store(uid, struct{}{})
+	// Neither an unreachable owner nor a long-running deletion permits expiry.
+	cache.EXPECT().Get(key).Return(node.name, nil).Times(2)
+	for _, connected := range []bool{false, true} {
+		node.connected = connected
+		if err := login.checkLoginState(uid); err != types.ErrPermissionDenied {
+			t.Fatalf("connected=%t: expected denial, got %v", connected, err)
+		}
+	}
+
+	// After a restart, recover this account's abandoned marker only.
+	owner.deleting.Delete(uid)
+	gomock.InOrder(
+		cache.EXPECT().Get(key).Return(node.name, nil),
+		cache.EXPECT().Expire(key, gomock.Any()).Return(nil),
+		cache.EXPECT().Get(key).Return("", types.ErrNotFound),
+		users.EXPECT().Get(uid).Return(&types.User{}, nil),
+	)
+	if err := login.checkLoginState(uid); err != nil {
+		t.Fatal(err)
 	}
 }
 

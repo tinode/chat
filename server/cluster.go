@@ -720,6 +720,12 @@ func (c *Cluster) Route(msg *ClusterRoute, rejected *bool) error {
 	return nil
 }
 
+// UserDeletePending reports whether this node still owns an in-progress deletion.
+func (c *Cluster) UserDeletePending(uid types.Uid, pending *bool) error {
+	_, *pending = globals.sessionStore.deleting.Load(uid)
+	return nil
+}
+
 // User cache & push notifications management. These are calls received by the Master from Proxy.
 // The Proxy expects no payload to be returned by the master.
 

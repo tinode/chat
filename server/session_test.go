@@ -148,7 +148,7 @@ func TestDispatchLogin(t *testing.T) {
 	cache := mock_store.NewMockPersistentCacheInterface(ctrl)
 	users := mock_store.NewMockUsersPersistenceInterface(ctrl)
 	store.PCache, store.Users, globals.sessionStore = cache, users, &SessionStore{}
-	cache.EXPECT().Get(deletionKeyPrefix+types.Uid(1).String()).Return("", types.ErrNotFound)
+	cache.EXPECT().Get(deletionKey(1)).Return("", types.ErrNotFound)
 	users.EXPECT().Get(types.Uid(1)).Return(&types.User{}, nil)
 	ss := mock_store.NewMockPersistentStorageInterface(ctrl)
 	aa := mock_auth.NewMockAuthHandler(ctrl)
@@ -1214,7 +1214,7 @@ func TestLoginDuringAccountDeletion(t *testing.T) {
 	store.PCache, store.Users = cache, users
 
 	rec := &auth.Rec{Uid: 42, AuthLevel: auth.LevelAuth, State: types.StateOK}
-	key := deletionKeyPrefix + rec.Uid.String()
+	key := deletionKey(rec.Uid)
 	s := &Session{sid: "pending"}
 	ss := &SessionStore{sessCache: map[string]*Session{s.sid: s}}
 
@@ -1222,18 +1222,18 @@ func TestLoginDuringAccountDeletion(t *testing.T) {
 	gomock.InOrder(
 		cache.EXPECT().Get(key).Return("", types.ErrNotFound),
 		users.EXPECT().Get(rec.Uid).DoAndReturn(func(uid types.Uid) (*types.User, error) {
+			ss.deleting.Store(uid, struct{}{})
 			ss.EvictUser(uid, "")
 			return &types.User{}, nil
 		}),
-		cache.EXPECT().Get(key).Return("1", nil),
-		cache.EXPECT().Expire(deletionKeyPrefix, gomock.Any()).Return(nil),
-		cache.EXPECT().Get(key).Return("1", nil),
+		cache.EXPECT().Get(key).Return("", nil),
 	)
 	if err := ss.admitLogin(s, rec); err != types.ErrPermissionDenied || !s.uid.IsZero() {
 		t.Fatalf("admitted login during deletion: uid=%v err=%v", s.uid, err)
 	}
 
 	// After commit an authenticator's earlier StateOK must no longer suffice.
+	ss.deleting.Delete(rec.Uid)
 	cache.EXPECT().Get(key).Return("", types.ErrNotFound)
 	users.EXPECT().Get(rec.Uid).Return(nil, nil)
 	if err := ss.admitLogin(s, rec); err != types.ErrUserNotFound || !s.uid.IsZero() {
@@ -1260,17 +1260,22 @@ func TestHardDeleteRollbackAllowsLogin(t *testing.T) {
 
 	s := unregTestSession("requester")
 	s.uid, s.authLvl = 42, auth.LevelRoot
-	key := deletionKeyPrefix + s.uid.String()
+	key := deletionKey(s.uid)
 	basic := mock_auth.NewMockAuthHandler(ctrl)
 	gomock.InOrder(
-		cache.EXPECT().Upsert(key, "1", true).Return(nil),
+		cache.EXPECT().Upsert(key, "", true).Return(nil),
 		storage.EXPECT().GetAuthNames().Return([]string{"basic"}),
 		storage.EXPECT().GetLogicalAuthHandler("basic").Return(basic),
 		basic.EXPECT().IsInitialized().Return(true),
 		basic.EXPECT().GetRealName().Return("basic"),
 		users.EXPECT().GetSubs(s.uid).Return(nil, nil),
 		users.EXPECT().GetOwnTopics(s.uid).Return(nil, nil),
-		users.EXPECT().Delete(s.uid, true).Return(types.ErrInternal),
+		users.EXPECT().Delete(s.uid, true).DoAndReturn(func(uid types.Uid, hard bool) error {
+			if _, pending := globals.sessionStore.deleting.Load(uid); !pending {
+				t.Fatal("account deletion guard released before database call")
+			}
+			return types.ErrInternal
+		}),
 		cache.EXPECT().Delete(key).Return(nil),
 		cache.EXPECT().Get(key).Return("", types.ErrNotFound),
 		users.EXPECT().Get(s.uid).Return(&types.User{}, nil),
@@ -1278,6 +1283,9 @@ func TestHardDeleteRollbackAllowsLogin(t *testing.T) {
 	replyDelUser(s, &ClientComMessage{Del: &MsgClientDel{Hard: true}, Timestamp: types.TimeNow()})
 	if msg := unregTestReply(t, s); msg.Ctrl.Code < 500 {
 		t.Fatal("expected a deletion error", msg)
+	}
+	if _, pending := globals.sessionStore.deleting.Load(s.uid); pending {
+		t.Fatal("deletion still pending after rollback")
 	}
 	next := &Session{}
 	if err := globals.sessionStore.admitLogin(next, &auth.Rec{Uid: s.uid}); err != nil || next.uid != s.uid {

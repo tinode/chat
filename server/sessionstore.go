@@ -64,6 +64,8 @@ func (w *boundedWaitGroup) Wait() {
 type SessionStore struct {
 	lock      sync.Mutex
 	evictions uint64
+	// Account deletions initiated here, indexed by user ID.
+	deleting sync.Map
 
 	// Support for long polling sessions: a list of sessions sorted by last access time.
 	// Needed for cleaning abandoned sessions.
@@ -232,7 +234,7 @@ func (ss *SessionStore) admitLogin(s *Session, rec *auth.Rec) error {
 		before := ss.evictions
 		ss.lock.Unlock()
 
-		if err := checkLoginState(rec.Uid); err != nil {
+		if err := ss.checkLoginState(rec.Uid); err != nil {
 			return err
 		}
 
