@@ -277,7 +277,7 @@ func TestUserGetAll(t *testing.T) {
 	for i, usr := range got {
 		// User agent is not compared.
 		usr.UserAgent = testData.Users[i].UserAgent
-		if !reflect.DeepEqual(&usr, testData.Users[i]) {
+		if !cmp.Equal(&usr, testData.Users[i], cmpopts.IgnoreUnexported(types.User{}, types.ObjHeader{})) {
 			t.Error(mismatchErrorString("User", &usr, testData.Users[i]))
 		}
 	}
@@ -1199,6 +1199,11 @@ func TestPCacheUpsert(t *testing.T) {
 }
 
 func TestPCacheGet(t *testing.T) {
+	// Entries created with failOnDuplicate also contain a creation timestamp.
+	if value, err := adp.PCacheGet("test_key2"); err != nil || value != "test_value2" {
+		t.Errorf("reading timestamped key: value=%q err=%v", value, err)
+	}
+
 	value, err := adp.PCacheGet("test_key")
 	if err != nil {
 		t.Fatal(err)
@@ -1458,6 +1463,24 @@ func TestFileDeleteUnused(t *testing.T) {
 }
 
 func TestUserDelete(t *testing.T) {
+	// One active channel reader and a previously deleted group subscription.
+	// Only the channel's parent group should lose a subscriber.
+	now := types.TimeNow()
+	for _, name := range []string{"grpReader", "grpFormer"} {
+		group := &types.Topic{SubCnt: 2}
+		group.Id = name
+		group.InitTimes()
+		if err := adp.TopicCreate(group); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := adp.TopicShare("", []*types.Subscription{
+		{Topic: "chnReader", User: testData.Users[1].Id},
+		{Topic: "grpFormer", User: testData.Users[1].Id, DeletedAt: &now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	err := adp.UserDelete(types.ParseUserId("usr"+testData.Users[0].Id), false)
 	if err != nil {
 		t.Fatal(err)
@@ -1491,6 +1514,17 @@ func TestUserDelete(t *testing.T) {
 
 	if !cursor2.IsNil() {
 		t.Error("User hard delete failed - user still exists")
+	}
+	for name, want := range map[string]int{"grpReader": 1, "grpFormer": 2} {
+		// Read the stored count directly because TopicGet recalculates it.
+		cur, err := rdb.Table("topics").Get(name).Field("SubCnt").Run(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got int
+		if err := cur.One(&got); err != nil || got != want {
+			t.Errorf("%s SubCnt=%d, want %d, err=%v", name, got, want, err)
+		}
 	}
 }
 

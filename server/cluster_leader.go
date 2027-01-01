@@ -187,11 +187,10 @@ func (c *Cluster) sendHealthChecks() {
 		c.fo.activeNodes = activeNodes
 		c.fo.activeNodesLock.Unlock()
 		c.rehash(activeNodes)
-		c.invalidateProxySubs("")
 		c.gcProxySessions(activeNodes)
 
 		logs.Info.Println("cluster: initiating failover rehash for nodes", activeNodes)
-		globals.hub.rehash <- true
+		globals.hub.rehash <- ""
 	}
 }
 
@@ -315,11 +314,10 @@ func (c *Cluster) run() {
 					logs.Info.Println("cluster: rehashing at a request of",
 						health.Leader, health.Nodes, health.Signature, c.ring.Signature())
 					c.rehash(health.Nodes)
-					c.invalidateProxySubs("")
 					c.gcProxySessions(health.Nodes)
 					rehashSkipped = false
 
-					globals.hub.rehash <- true
+					globals.hub.rehash <- ""
 				} else {
 					rehashSkipped = true
 				}

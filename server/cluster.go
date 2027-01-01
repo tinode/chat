@@ -234,6 +234,11 @@ type ClusterResp struct {
 
 	// Original request type.
 	OrigReqType ProxyReqType
+
+	// The proxy must detach the affected sessions, on a reply or a broadcast.
+	Evict bool
+	// User whose sessions are to be detached. Zero: all sessions, the topic is gone.
+	EvictUid types.Uid
 }
 
 // ClusterPing is used to detect node restarts.
@@ -276,13 +281,16 @@ func (n *ClusterNode) reconnect() {
 			statsInc("LiveClusterNodes", 1)
 			logs.Info.Println("cluster: connected to", n.name)
 			// Send this node credentials to the new node.
-			var unused bool
-			n.call("Cluster.Ping",
-				&ClusterPing{
-					Node:        globals.cluster.thisNodeName,
-					Fingerprint: globals.cluster.fingerprint,
-				},
-				&unused)
+			// The cluster is nil if the server is shutting down.
+			if c := globals.cluster; c != nil {
+				var unused bool
+				n.call("Cluster.Ping",
+					&ClusterPing{
+						Node:        c.thisNodeName,
+						Fingerprint: c.fingerprint,
+					},
+					&unused)
+			}
 			return
 		} else if count == 0 {
 			reconnTicker = time.NewTicker(clusterDefaultReconnectTime)
@@ -388,7 +396,6 @@ func (n *ClusterNode) callAsync(proc string, req, resp any, done chan *rpc.Call)
 
 // proxyToMaster forwards request from topic proxy to topic master.
 func (n *ClusterNode) proxyToMaster(msg *ClusterReq) error {
-	msg.Node = globals.cluster.thisNodeName
 	var rejected bool
 	err := n.call("Cluster.TopicMaster", msg, &rejected)
 	if err == nil && rejected {
@@ -463,6 +470,8 @@ func (n *ClusterNode) stopMultiplexingSession(msess *Session) {
 	if msess == nil {
 		return
 	}
+	// A following join must create a fresh session even if the old writer is still running.
+	globals.sessionStore.Delete(msess)
 	msess.stopSession(nil)
 	n.lock.Lock()
 	delete(n.msess, msess.sid)
@@ -589,8 +598,11 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 	case ProxyReqLeave:
 		if t := globals.hub.topicGet(msg.RcptTo); t != nil {
 			t.unreg <- msg.CliMsg
+		} else if msg.CliMsg.Leave != nil && msg.CliMsg.Leave.Unsub {
+			unregUnloadedTopic(msg.CliMsg, sess)
 		} else {
-			logs.Warn.Println("cluster: leave request for unknown topic", msg.RcptTo)
+			// Nothing to detach from a topic which is not loaded.
+			sess.queueOut(NoErrReply(msg.CliMsg, msg.CliMsg.Timestamp))
 		}
 
 	case ProxyReqMeta:
@@ -603,14 +615,10 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 					"; orig sid ", sess.sid)
 			}
 		} else if msg.CliMsg.Del != nil && msg.CliMsg.MetaWhat == constMsgDelTopic {
-			// The master topic is not loaded: the hub handles the deletion of an offline topic.
-			select {
-			case globals.hub.unreg <- &topicUnreg{rcptTo: msg.RcptTo, pkt: msg.CliMsg, sess: sess, del: true}:
-			default:
-				sess.queueOut(ErrServiceUnavailableReply(msg.CliMsg, msg.CliMsg.Timestamp))
-				logs.Warn.Println("cluster: del req failed - hub.unreg queue full, topic ", msg.RcptTo,
-					"; orig sid ", sess.sid)
-			}
+			unregUnloadedTopic(msg.CliMsg, sess)
+		} else if msg.CliMsg.Del != nil && msg.CliMsg.MetaWhat == constMsgDelSub {
+			// Removing another user requires an attached admin on a loaded topic.
+			sess.queueOut(ErrAttachFirst(msg.CliMsg, types.TimeNow()))
 		} else {
 			logs.Warn.Println("cluster: meta request for unknown topic", msg.RcptTo)
 		}
@@ -645,6 +653,17 @@ func (c *Cluster) TopicMaster(msg *ClusterReq, rejected *bool) error {
 	}
 
 	return nil
+}
+
+// unregUnloadedTopic asks the hub to delete a topic or a subscription while the master topic is not loaded.
+func unregUnloadedTopic(msg *ClientComMessage, sess *Session) {
+	select {
+	case globals.hub.unreg <- &topicUnreg{rcptTo: msg.RcptTo, pkt: msg, sess: sess, del: true}:
+	default:
+		sess.queueOut(ErrServiceUnavailableReply(msg, msg.Timestamp))
+		logs.Warn.Println("cluster: unreg req failed - hub.unreg queue full, topic ", msg.RcptTo,
+			"; orig sid ", sess.sid)
+	}
 }
 
 // TopicProxy is a gRPC endpoint at topic proxy which receives topic master responses.
@@ -701,12 +720,23 @@ func (c *Cluster) Route(msg *ClusterRoute, rejected *bool) error {
 	return nil
 }
 
+// UserDeletePending reports whether this node still owns an in-progress deletion.
+func (c *Cluster) UserDeletePending(uid types.Uid, pending *bool) error {
+	_, *pending = globals.sessionStore.deleting.Load(uid)
+	return nil
+}
+
 // User cache & push notifications management. These are calls received by the Master from Proxy.
 // The Proxy expects no payload to be returned by the master.
 
 // UserCacheUpdate endpoint receives updates to user's cached values as well as sends push notifications.
 func (c *Cluster) UserCacheUpdate(msg *UserCacheReq, rejected *bool) error {
 	if msg.Gone {
+		// A missing user ID would match unauthenticated sessions.
+		if msg.UserId.IsZero() {
+			*rejected = true
+			return nil
+		}
 		// User is deleted. Evict all user's sessions.
 		globals.sessionStore.EvictUser(msg.UserId, "")
 
@@ -734,7 +764,8 @@ func (c *Cluster) Ping(ping *ClusterPing, unused *bool) error {
 	} else if node.fingerprint != ping.Fingerprint {
 		// Remote node restarted.
 		node.fingerprint = ping.Fingerprint
-		c.invalidateProxySubs(ping.Node)
+		// Unload proxies of the topics mastered at the restarted node.
+		globals.hub.rehash <- ping.Node
 		c.gcProxySessionsForNode(ping.Node)
 	}
 
@@ -783,7 +814,7 @@ func (c *Cluster) routeUserReq(req *UserCacheReq) error {
 		}
 	} else if req.Gone {
 		// Message that the user is deleted is sent to all nodes.
-		r := &UserCacheReq{Node: c.thisNodeName, UserIdList: req.UserIdList, Gone: true}
+		r := &UserCacheReq{Node: c.thisNodeName, UserId: req.UserId, Gone: true}
 		for _, n := range c.nodes {
 			reqByNode[n.name] = r
 		}
@@ -1126,11 +1157,8 @@ func (c *Cluster) shutdown() {
 	if globals.cluster == nil {
 		return
 	}
-	for _, n := range c.nodes {
-		close(n.rpcDone)
-		close(n.p2mSender)
-	}
-
+	// The rpcDone and p2mSender channels of the nodes are not closed: requests may still
+	// be queued and RPC calls may be in flight while the rest of the server is shutting down.
 	globals.cluster.proxyEventQueue.Stop()
 	globals.cluster = nil
 
@@ -1167,41 +1195,6 @@ func (c *Cluster) rehash(nodes []string) []string {
 	c.ring = ring
 
 	return ringKeys
-}
-
-// invalidateProxySubs iterates over sessions proxied on this node and for each session
-// sends "{pres term}" informing that the topic subscription (attachment) was lost:
-// - Called immediately after Cluster.rehash() for all relocated topics (forNode == "").
-// - Called for topics hosted at a specific node when a node restart is detected.
-// TODO: consider resubscribing to topics instead of forcing sessions to resubscribe.
-func (c *Cluster) invalidateProxySubs(forNode string) {
-	sessions := make(map[*Session][]string)
-	globals.hub.topics.Range(func(_, v any) bool {
-		topic := v.(*Topic)
-		if !topic.isProxy {
-			// Topic isn't a proxy.
-			return true
-		}
-		if forNode == "" {
-			if topic.masterNode == c.ring.Get(topic.name) {
-				// The topic hasn't moved. Continue.
-				return true
-			}
-		} else if topic.masterNode != forNode {
-			// The topic is hosted at a different node than the restarted node.
-			return true
-		}
-
-		for s, psd := range topic.sessions {
-			// FIXME: 'me' topic must be the last one in the list for each topic.
-			sessions[s] = append(sessions[s], topicNameForUser(topic.name, psd.uid, psd.isChanSub))
-		}
-		return true
-	})
-
-	for s, topicsToTerminate := range sessions {
-		s.presTermDirect(topicsToTerminate)
-	}
 }
 
 // gcProxySessions terminates orphaned proxy sessions at a master node for all lost nodes (allNodes minus activeNodes).
@@ -1260,6 +1253,9 @@ func (sess *Session) clusterWriteLoop(forTopic string) {
 			}
 			srvMsg := msg.(*ServerComMessage)
 			response := &ClusterResp{SrvMsg: srvMsg}
+			if srvMsg.evict {
+				response.Evict, response.EvictUid = true, srvMsg.uid
+			}
 			if srvMsg.sess == nil {
 				response.OrigSid = "*"
 			} else {

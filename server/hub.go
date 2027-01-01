@@ -17,6 +17,7 @@ import (
 
 	"github.com/tinode/chat/server/auth"
 	"github.com/tinode/chat/server/logs"
+	"github.com/tinode/chat/server/push"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
 )
@@ -91,8 +92,9 @@ type Hub struct {
 	// Channel for suspending/resuming users, buffered 128.
 	userStatus chan *userStatusReq
 
-	// Cluster request to rehash topics, unbuffered
-	rehash chan bool
+	// Cluster request to rehash topics, unbuffered. The value is the name of the
+	// restarted node or a blank string if the ring hash has changed.
+	rehash chan string
 
 	// Request to shutdown, unbuffered
 	shutdown chan chan<- bool
@@ -111,6 +113,10 @@ func (h *Hub) topicPut(name string, t *Topic) {
 }
 
 func (h *Hub) topicDel(name string, expected *Topic) bool {
+	// Queue cleanup before a replacement proxy can send joins to the same master.
+	if expected.isProxy {
+		expected.notifyProxyGone()
+	}
 	if h.topics.CompareAndDelete(name, expected) {
 		h.numTopics.Add(-1)
 		return true
@@ -126,7 +132,7 @@ func newHub() *Hub {
 		routeSrv:   make(chan *ServerComMessage, 4096),
 		join:       make(chan *ClientComMessage, 256),
 		unreg:      make(chan *topicUnreg, 256),
-		rehash:     make(chan bool),
+		rehash:     make(chan string),
 		meta:       make(chan *ClientComMessage, 128),
 		userStatus: make(chan *userStatusReq, 128),
 		shutdown:   make(chan chan<- bool),
@@ -217,6 +223,10 @@ func (h *Hub) run() {
 				go topicInit(t, join, h)
 			} else {
 				// Topic found.
+				if join.sess == nil {
+					// Internal request to load a topic which is already loaded.
+					continue
+				}
 				if t.isInactive() {
 					// Topic is either not ready or being deleted.
 					if join.sess.inflightReqs != nil {
@@ -311,25 +321,29 @@ func (h *Hub) run() {
 				go h.stopTopicsForUser(unreg.forUser, reason, unreg.done)
 			}
 
-		case <-h.rehash:
-			// Cluster rehashing. Some previously local topics became remote,
+		case restarted := <-h.rehash:
+			// Cluster rehashing or restart of a node. Some previously local topics became remote,
 			// and the other way round.
 			// Such topics must be shut down at this node.
 			h.topics.Range(func(_, t any) bool {
 				topic := t.(*Topic)
-				// Handle two cases:
+				// Handle three cases:
 				// 1. Master topic has moved out to another node.
 				// 2. Proxy topic is running on a new master node
 				//    (i.e. the master topic has moved to this node).
-				if topic.isProxy != globals.cluster.isRemoteTopic(topic.name) {
+				// 3. Proxy topic has lost its master: it moved between remote nodes or its
+				//    node restarted. The new master does not know about the attached sessions.
+				if topic.isProxy != globals.cluster.isRemoteTopic(topic.name) ||
+					(topic.isProxy && (topic.masterNode == restarted ||
+						topic.masterNode != globals.cluster.ring.Get(topic.name))) {
 					h.topicUnreg(nil, topic.name, nil, nil, StopRehashing)
 				}
 				return true
 			})
 
-			// Check if 'sys' topic has migrated to this node.
-			if h.topicGet("sys") == nil && !globals.cluster.isRemoteTopic("sys") {
-				// Yes, 'sys' has migrated here. Initialize it.
+			// 'sys' is loaded at every node, either as a master or as a proxy.
+			if h.topicGet("sys") == nil {
+				// It was just shut down. Initialize it again.
 				// The h.join is unbuffered. We must call from another goroutine. Otherwise deadlock.
 				go func() {
 					h.join <- &ClientComMessage{RcptTo: "sys", Original: "sys"}
@@ -405,6 +419,7 @@ func (h *Hub) topicsStateForUser(uid types.Uid, suspended bool) {
 // The topic does the same, without a request, when the last user unsubscribes.
 //
 // 1.2 Topic is offline
+// {leave unsub=true} from a proxy of an offline topic is handled the same way, except the owner is refused.
 // 1.2.1 If requester is the owner
 // 1.2.1.1 Hub deletes topic from database
 // 1.2.2 If not the owner
@@ -427,6 +442,8 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 			asUid = types.ParseUserId(msg.AsUser)
 		}
 		t := h.topicGet(topic)
+		// The request is {leave unsub=true} rather than {del topic}.
+		unsub := msg != nil && msg.Leave != nil
 		if origin != nil && origin != t {
 			// The topic which asked to be deleted is no longer registered.
 			if msg == nil {
@@ -441,7 +458,15 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 			// Case 1.1: topic is online
 			// Take category from the name: t.cat is not safe to read while the topic is loading.
 			cat := types.GetTopicCat(topic)
-			if origin == nil && t.isInactive() {
+			if unsub {
+				// The topic got loaded while the request was in flight: it unsubscribes the user.
+				select {
+				case t.unreg <- msg:
+				default:
+					sess.queueOut(ErrServiceUnavailableReply(msg, now))
+					logs.Err.Println("hub.topicUnreg: topic's unreg queue is full", topic, sess.sid)
+				}
+			} else if origin == nil && t.isInactive() {
 				// The topic is still loading or is already being deleted.
 				sess.queueOut(ErrLockedReply(msg, now))
 			} else if origin != nil || (!t.isProxy && cat != types.TopicCatP2P && !asUid.IsZero() &&
@@ -506,6 +531,13 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 				return nil
 			}
 
+			// The requester's node may still have sessions attached to a proxy of this topic: the reply
+			// tells it to detach those of user `uid`, or all of them if the topic is gone (zero uid).
+			evictReply := func(resp *ServerComMessage, uid types.Uid) {
+				resp.evict, resp.uid = true, uid
+				sess.queueOut(resp)
+			}
+
 			// Is user a channel subscriber? Use chnABC instead of grpABC and get only this user's subscription.
 			var opts *types.QueryOpt
 			if types.IsChannel(msg.Original) {
@@ -526,7 +558,12 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 					// No subscribers: delete.
 					store.Topics.Delete(topic, false, true)
 				}
-				sess.queueOut(InfoNoActionReply(msg, now))
+				var uid types.Uid
+				if opts != nil {
+					// Only the channel reader's own subscription was queried.
+					uid = asUid
+				}
+				evictReply(InfoNoActionReply(msg, now), uid)
 				return nil
 			}
 
@@ -542,10 +579,12 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 
 			if sub == nil {
 				// If user has no subscription, tell him all is fine
-				sess.queueOut(InfoNoActionReply(msg, now))
+				evictReply(InfoNoActionReply(msg, now), asUid)
 				return nil
 			}
 
+			// Whose sessions lose access: the requester's, unless the whole topic is deleted.
+			evictUid := asUid
 			if !(sub.ModeGiven & sub.ModeWant).IsOwner() {
 				// Case 1.2.2.1 Not the owner, but possibly last subscription in a P2P topic.
 
@@ -558,16 +597,21 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 					}
 					// Inform plugin that the topic was deleted.
 					pluginTopic(&Topic{name: topic}, plgActDel)
+					evictUid = types.ZeroUid
 				} else if err := store.Subs.Delete(topic, asUid); err != nil {
 					// Not P2P or more than 1 subscription left.
 					// Delete user's own subscription only
 					if err == types.ErrNotFound {
-						sess.queueOut(InfoNoActionReply(msg, now))
+						evictReply(InfoNoActionReply(msg, now), asUid)
 						err = nil
 					} else {
 						sess.queueOut(ErrUnknownReply(msg, now))
 					}
 					return err
+				}
+
+				if types.IsChannel(topic) {
+					push.ChannelSub(&push.ChannelReq{Uid: asUid, Channel: topic, Unsub: true})
 				}
 
 				// Notify user's other sessions that the subscription is gone
@@ -584,6 +628,10 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 
 				// Inform plugin that the subscription was deleted.
 				pluginSubscription(sub, plgActDel)
+			} else if unsub {
+				// The owner cannot unsubscribe.
+				sess.queueOut(ErrPermissionDeniedReply(msg, now))
+				return nil
 			} else {
 				// Case 1.2.1.1: owner, delete the group topic from db. Only group topics have owners.
 				// We don't know if the group topic is a channel, but cleaning it as a channel does no harm
@@ -602,9 +650,10 @@ func (h *Hub) topicUnreg(sess *Session, topic string, msg *ClientComMessage, ori
 
 				// Inform plugin that the topic was deleted.
 				pluginTopic(&Topic{name: topic}, plgActDel)
+				evictUid = types.ZeroUid
 			}
 
-			sess.queueOut(NoErrReply(msg, now))
+			evictReply(NoErrReply(msg, now), evictUid)
 		}
 	} else {
 		// Case 2: just unregister.

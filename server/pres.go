@@ -675,6 +675,21 @@ func presSingleUserOfflineOffline(uid types.Uid, original, what string, params *
 	}
 }
 
+// Notify group sharers of default access changes. The caller notifies the actor's other sessions.
+func (t *Topic) presPubDefaultAccess(actor types.Uid, skipSid string) {
+	// presSubsOffline passes "upd" to all joiners regardless of the access filter.
+	for uid, pud := range t.perUser {
+		if uid == actor || pud.deleted {
+			continue
+		}
+
+		mode := pud.modeGiven & pud.modeWant
+		if mode.IsJoiner() && mode.IsSharer() {
+			t.presSingleUserOffline(uid, mode, "upd", nilPresParams, skipSid, false)
+		}
+	}
+}
+
 // Let other sessions of a given user know what messages are now received/read.
 // If both 'read' and 'recv' != 0 then 'read' takes precedence over 'recv'.
 // Cases U

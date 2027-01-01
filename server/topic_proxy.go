@@ -14,6 +14,14 @@ import (
 	"github.com/tinode/chat/server/store/types"
 )
 
+func (t *Topic) notifyProxyGone() {
+	t.proxyGone.Do(func() {
+		if err := globals.cluster.topicProxyGone(t.name); err != nil {
+			logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
+		}
+	})
+}
+
 func (t *Topic) runProxy(hub *Hub) {
 	defer close(t.done)
 
@@ -98,13 +106,9 @@ func (t *Topic) runProxy(hub *Hub) {
 		case request := <-t.userDelete:
 			if t.handleUserDelete(hub, request) {
 				for s := range t.sessions {
-					s.detachSession(t.name)
+					s.delSub(t.name)
 				}
 				t.rejectPending()
-
-				if err := globals.cluster.topicProxyGone(t.name); err != nil {
-					logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
-				}
 
 				if request.done != nil {
 					request.done <- true
@@ -116,15 +120,17 @@ func (t *Topic) runProxy(hub *Hub) {
 			t.proxyMasterResponse(msg, killTimer)
 
 		case sd := <-t.exit:
+			// Shutdown may bypass hub.topicDel.
+			t.notifyProxyGone()
+
 			// Tell sessions to remove the topic
-			for s := range t.sessions {
-				s.detachSession(t.name)
+			for s, pssd := range t.sessions {
+				s.delSub(t.name)
+				if sd.reason == StopRehashing {
+					s.presTermDirect([]string{topicNameForUser(t.name, pssd.uid, pssd.isChanSub)})
+				}
 			}
 			t.rejectPending()
-
-			if err := globals.cluster.topicProxyGone(t.name); err != nil {
-				logs.Warn.Printf("proxy topic[%s] shutdown: failed to notify master - %s", t.name, err)
-			}
 
 			// Report completion back to sender, if 'done' is not nil.
 			if sd.done != nil {
@@ -208,6 +214,8 @@ func (t *Topic) proxyMasterResponse(msg *ClusterResp, killTimer *time.Timer) {
 	if msg.OrigSid == "*" {
 		// It is a broadcast.
 		switch {
+		case msg.Evict:
+			t.evictProxySessions(msg.EvictUid, msg.SrvMsg.SkipSid, killTimer)
 		case msg.SrvMsg.Pres != nil || msg.SrvMsg.Data != nil || msg.SrvMsg.Info != nil:
 			// Regular broadcast.
 			t.handleProxyBroadcast(msg.SrvMsg)
@@ -217,6 +225,10 @@ func (t *Topic) proxyMasterResponse(msg *ClusterResp, killTimer *time.Timer) {
 		default:
 		}
 	} else {
+		if msg.Evict {
+			t.evictProxySessions(msg.EvictUid, msg.OrigSid, killTimer)
+		}
+
 		sess := globals.sessionStore.Get(msg.OrigSid)
 		if sess == nil {
 			logs.Warn.Printf("proxy topic[%s]: session %s not found; already terminated?", t.name, msg.OrigSid)
@@ -298,7 +310,7 @@ func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage, killTimer *time.Timer)
 		for sess := range t.sessions {
 			// Proxy topic may only have ordinary sessions. No multiplexing or proxy sessions here.
 			if _, removed := t.remSession(sess, msg.uid); removed {
-				sess.detachSession(t.name)
+				sess.delSub(t.name)
 				if sess.sid != msg.SkipSid {
 					sess.queueOut(msg)
 				}
@@ -308,6 +320,29 @@ func (t *Topic) proxyCtrlBroadcast(msg *ServerComMessage, killTimer *time.Timer)
 			// Unload the proxy, otherwise it may outlive the master topic.
 			killTimer.Reset(idleProxyTopicTimeout)
 		}
+	}
+}
+
+// evictProxySessions detaches sessions of the user who lost the subscription,
+// or all sessions if uid is zero. The session skipSid is not notified:
+// it gets a reply to its request.
+func (t *Topic) evictProxySessions(uid types.Uid, skipSid string, killTimer *time.Timer) {
+	now := types.TimeNow()
+	for sess := range t.sessions {
+		pssd, removed := t.remSession(sess, uid)
+		if !removed {
+			continue
+		}
+		sess.delSub(t.name)
+		if sess.sid != skipSid {
+			msg := NoErrEvicted("", topicNameForUser(t.name, pssd.uid, pssd.isChanSub), now)
+			msg.Ctrl.Params = map[string]any{"unsub": true}
+			sess.queueOut(msg)
+		}
+	}
+	if len(t.sessions) == 0 {
+		// Unload the proxy, otherwise it may outlive the master topic.
+		killTimer.Reset(idleProxyTopicTimeout)
 	}
 }
 

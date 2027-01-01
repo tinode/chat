@@ -194,6 +194,11 @@ func replyCreateUser(s *Session, msg *ClientComMessage, rec *auth.Rec) {
 		// Process user's login request.
 		_, missing, _ := stringSliceDelta(globals.authValidators[rec.AuthLevel], validated)
 		reply = s.onLogin(msg.Id, msg.Timestamp, rec, missing)
+		if reply.Ctrl.Code >= 400 {
+			s.queueOut(reply)
+			pluginAccount(&user, plgActCreate)
+			return
+		}
 	} else {
 		// Not using the new account for logging in.
 		reply = NoErrCreated(msg.Id, "", msg.Timestamp)
@@ -582,8 +587,52 @@ func changeUserState(s *Session, uid types.Uid, user *types.User, msg *ClientCom
 	return true, err
 }
 
+func deletionKey(uid types.Uid) string {
+	// Expire matches prefixes, including SQL LIKE patterns. Use a fixed-width
+	// encoding without wildcards so recovery can only affect this account.
+	return "deleting:" + uid.String32()
+}
+
+// checkLoginState checks the shared deletion marker before reading the account.
+// Once the marker is cleared, a committed deletion is visible in the user table.
+func (ss *SessionStore) checkLoginState(uid types.Uid) error {
+	key := deletionKey(uid)
+	if owner, err := store.PCache.Get(key); err == nil {
+		// A long-running deletion can outlive the recovery window. Only
+		// recover abandoned markers after checking with the initiating node.
+		cutoff := time.Now().Add(-time.Hour)
+		var active bool
+		if c := globals.cluster; c != nil && owner != c.thisNodeName {
+			node := c.nodes[owner]
+			if node == nil || node.call("Cluster.UserDeletePending", uid, &active) != nil {
+				return types.ErrPermissionDenied
+			}
+		} else {
+			_, active = ss.deleting.Load(uid)
+		}
+		if active {
+			return types.ErrPermissionDenied
+		}
+		if err := store.PCache.Expire(key, cutoff); err != nil {
+			return err
+		}
+		if _, err = store.PCache.Get(key); err == nil {
+			return types.ErrPermissionDenied
+		} else if err != types.ErrNotFound {
+			return err
+		}
+	} else if err != types.ErrNotFound {
+		return err
+	}
+	state, err := userGetState(uid)
+	if err == nil && state != types.StateOK {
+		return types.ErrPermissionDenied
+	}
+	return err
+}
+
 // Request to delete a user:
-// 1. Disable user's login
+// 1. Consult authenticators that may refuse deletion.
 // 2. Terminate all user's sessions except the current session.
 // 3. Stop all active topics
 // 4. Notify other subscribers that topics are being deleted.
@@ -617,11 +666,41 @@ func replyDelUser(s *Session, msg *ClientComMessage) {
 		return
 	}
 
-	// Disable all authenticators
+	// Serialize deletions and block login on every node until commit or rollback.
+	if _, busy := globals.sessionStore.deleting.LoadOrStore(uid, struct{}{}); busy {
+		s.queueOut(ErrLocked(msg.Id, "", msg.Timestamp))
+		return
+	}
+	defer globals.sessionStore.deleting.Delete(uid)
+	var owner string
+	if globals.cluster != nil {
+		owner = globals.cluster.thisNodeName
+	}
+	key := deletionKey(uid)
+	if err := store.PCache.Upsert(key, owner, true); err != nil {
+		if err == types.ErrDuplicate {
+			s.queueOut(ErrLocked(msg.Id, "", msg.Timestamp))
+		} else {
+			s.queueOut(decodeStoreError(err, msg.Id, msg.Timestamp, nil))
+		}
+		return
+	}
+	defer func() {
+		if err := store.PCache.Delete(key); err != nil {
+			logs.Err.Println("replyDelUser: cannot clear deletion marker", uid, err)
+		}
+	}()
+
+	// Give external authenticators a chance to refuse deletion.
 	authnames := store.Store.GetAuthNames()
 	for _, name := range authnames {
 		hdl := store.Store.GetLogicalAuthHandler(name)
 		if !hdl.IsInitialized() {
+			continue
+		}
+		// Hard deletion removes basic auth records in the database with the user.
+		// Deleting them here would lock the user out if the transaction rolls back.
+		if msg.Del.Hard && hdl.GetRealName() == "basic" {
 			continue
 		}
 		if err := hdl.DelRecords(uid); err != nil {
@@ -638,7 +717,11 @@ func replyDelUser(s *Session, msg *ClientComMessage) {
 	// Terminate all sessions. Skip the current session so the requester gets a response.
 	globals.sessionStore.EvictUser(uid, s.sid)
 	// Remove user from cache and announce to cluster that the user is deleted.
-	usersRemoveUser(uid)
+	if err := usersRemoveUser(uid); err != nil {
+		logs.Warn.Println("replyDelUser: cluster eviction failed", uid, err)
+		s.queueOut(ErrClusterUnreachableReply(msg, msg.Timestamp))
+		return
+	}
 
 	// Stop topics where the user is the owner and p2p topics.
 	done := make(chan bool)
@@ -846,11 +929,7 @@ func usersRegisterUser(uid types.Uid, add bool) {
 }
 
 // Stop tracking user and remove him from cache.
-func usersRemoveUser(uid types.Uid) {
-	if globals.usersUpdate == nil {
-		return
-	}
-
+func usersRemoveUser(uid types.Uid) error {
 	upd := &UserCacheReq{UserId: uid, Gone: true}
 	if !globals.cluster.isRemoteTopic(uid.UserId()) {
 		select {
@@ -861,8 +940,9 @@ func usersRemoveUser(uid types.Uid) {
 
 	if globals.cluster != nil {
 		// Announce to cluster even if the user is local.
-		globals.cluster.routeUserReq(upd)
+		return globals.cluster.routeUserReq(upd)
 	}
+	return nil
 }
 
 // Account users as members of an active topic. Used for cache management.

@@ -796,9 +796,11 @@ func (a *adapter) UserGetAll(ids ...t.Uid) ([]t.User, error) {
 // UserDelete deletes user record.
 func (a *adapter) UserDelete(uid t.Uid, hard bool) error {
 	// Get a list of topic names owned by the user (as 'grp' and 'chn').
-	ownTopics, err := a.topicNamesForUser(rdb.DB(a.dbName).Table("topics").
-		GetAllByIndex("Owner", uid.String()).Filter(rdb.Row.Field("State").Eq(t.StateDeleted).Not()).
-		Field("Id"), true)
+	owned := rdb.DB(a.dbName).Table("topics").GetAllByIndex("Owner", uid.String())
+	if !hard {
+		owned = owned.Filter(rdb.Row.Field("State").Ne(t.StateDeleted))
+	}
+	ownTopics, err := a.topicNamesForUser(owned.Field("Id"), true)
 	if err != nil {
 		logs.Err.Println("UserDelete: cannot get user's own topics:", err)
 		return err
@@ -827,7 +829,6 @@ func (a *adapter) UserDelete(uid t.Uid, hard bool) error {
 			// 1. Delete dellog
 			// 2. Decrement use counter of fileuploads: topic itself and messages.
 			// 3. Delete all messages.
-			// 4. Delete subscriptions.
 			if _, err = rdb.DB(a.dbName).Table("topics").GetAll(ownTopics...).ForEach(
 				func(topic rdb.Term) rdb.Term {
 					return rdb.Expr([]any{
@@ -837,7 +838,7 @@ func (a *adapter) UserDelete(uid t.Uid, hard bool) error {
 							[]any{topic.Field("Id"), rdb.MaxVal},
 							rdb.BetweenOpts{Index: "Topic_DelId"}).Delete(),
 						// Decrement topic attachment UseCounter
-						rdb.DB(a.dbName).Table("fileuploads").GetAll(topic.Field("Attachments")).
+						rdb.DB(a.dbName).Table("fileuploads").GetAll(rdb.Args(topic.Field("Attachments").Default([]string{}))).
 							Update(func(fu rdb.Term) any {
 								return map[string]any{"UseCount": fu.Field("UseCount").Default(1).Sub(1)}
 							}),
@@ -863,17 +864,18 @@ func (a *adapter) UserDelete(uid t.Uid, hard bool) error {
 							[]any{topic.Field("Id"), rdb.MinVal},
 							[]any{topic.Field("Id"), rdb.MaxVal},
 							rdb.BetweenOpts{Index: "Topic_SeqId"}).Delete(),
-						// Delete subscriptions
-						rdb.DB(a.dbName).Table("subscriptions").
-							GetAllByIndex("Topic", topic.Field("Id")).Delete(),
 					})
 				}).RunWrite(a.conn); err != nil {
 				return err
 			}
 
-			// And finally delete the topics.
-			if _, err = rdb.DB(a.dbName).Table("topics").GetAllByIndex("Owner", uid.String()).
+			// Channel subscriptions use a different name from their parent group.
+			if _, err = rdb.DB(a.dbName).Table("subscriptions").GetAllByIndex("Topic", ownTopics...).
 				Delete().RunWrite(a.conn); err != nil {
+				return err
+			}
+
+			if _, err = owned.Delete().RunWrite(a.conn); err != nil {
 				return err
 			}
 		}
@@ -2038,20 +2040,37 @@ func (a *adapter) subsDelForUser(user t.Uid, hard bool) error {
 
 	forUser := user.String()
 
-	// Get all topics the user is subscribed to. Channels are left as channels.
-	topics, err := a.topicNamesForUser(rdb.DB(a.dbName).Table("subscriptions").
-		GetAllByIndex("User", forUser).Field("Topic"), false)
+	// Cleanup needs the original names, including previously deleted subscriptions.
+	cursor, err := rdb.DB(a.dbName).Table("subscriptions").GetAllByIndex("User", forUser).
+		Pluck("Topic", "DeletedAt").Run(a.conn)
 	if err != nil {
-		logs.Err.Println("subsDelForUser: topicNamesForUser:", err)
+		return err
+	}
+	defer cursor.Close()
+
+	var topics, active []any
+	var sub t.Subscription
+	for cursor.Next(&sub) {
+		topics = append(topics, sub.Topic)
+		if sub.DeletedAt == nil {
+			name := sub.Topic
+			if t.IsChannel(name) {
+				name = t.ChnToGrp(name)
+			}
+			active = append(active, name)
+		}
+		sub = t.Subscription{}
+	}
+	if err = cursor.Err(); err != nil {
 		return err
 	}
 
-	// 1. Decrement SubCnt in topic.
-	if _, err = rdb.DB(a.dbName).Table("topics").Get(topics...).
-		Update(map[string]any{"SubCnt": rdb.Row.Field("SubCnt").
-			Default(1).Sub(1)}).
-		RunWrite(a.conn); err != nil {
-		return err
+	if len(active) > 0 {
+		if _, err = rdb.DB(a.dbName).Table("topics").GetAll(active...).
+			Update(map[string]any{"SubCnt": rdb.Row.Field("SubCnt").Default(1).Sub(1)}).
+			RunWrite(a.conn); err != nil {
+			return err
+		}
 	}
 
 	err = a.clearUserDellog(user, topics)
@@ -2998,12 +3017,15 @@ func (a *adapter) PCacheGet(key string) (string, error) {
 		return "", t.ErrNotFound
 	}
 
-	var result map[string]string
+	// Cache entries can also contain a non-string CreatedAt timestamp.
+	var result struct {
+		Value string `json:"value"`
+	}
 	if err = cursor.One(&result); err != nil {
 		return "", err
 	}
 
-	return result["value"], nil
+	return result.Value, nil
 }
 
 // PCacheUpsert creates or updates a persistent cache entry.

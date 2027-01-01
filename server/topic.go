@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,7 @@ type Topic struct {
 
 	// Name of the master node for this topic if isProxy is true.
 	masterNode string
+	proxyGone  sync.Once
 
 	// Time when the topic was first created.
 	created time.Time
@@ -658,7 +660,11 @@ func (t *Topic) handleTopicTermination(sd *shutDown) {
 	for s, pssd := range t.sessions {
 		if sd.reason == StopDeleted {
 			var evicted []types.Uid
-			if s.isMultiplex() {
+			if s.isMultiplex() && t.cat == types.TopicCatGrp {
+				// Only the proxy knows all attached sessions, including background
+				// users and channel readers. A zero eviction uid detaches them all.
+				s.queueOut(&ServerComMessage{evict: true, SkipSid: sd.skipSid})
+			} else if s.isMultiplex() {
 				// The proxy topic cannot tell that the master is gone.
 				evicted = pssd.muids
 				if t.cat == types.TopicCatP2P {
@@ -2400,7 +2406,7 @@ func (t *Topic) replySetDesc(sess *Session, asUid types.Uid, asChan bool,
 		return
 	}
 
-	// DefaultAccess and/or Public have chanegd
+	// Public and/or Trusted have changed
 	var sendCommon bool
 	// Private has changed
 	var sendPriv bool
@@ -2521,7 +2527,8 @@ func (t *Topic) replySetDesc(sess *Session, asUid types.Uid, asChan bool,
 		t.perUser[asUid] = pud
 	}
 
-	if sendCommon || sendPriv {
+	_, sendAccess := core["Access"]
+	if sendCommon || sendPriv || sendAccess {
 		// t.public/t.trusted, t.accessAuth/Anon have changed, make an announcement
 		if sendCommon {
 			if t.cat == types.TopicCatMe {
@@ -2532,7 +2539,10 @@ func (t *Topic) replySetDesc(sess *Session, asUid types.Uid, asChan bool,
 				filter := &presFilters{excludeUser: asUid.UserId(), filterIn: types.ModeJoin}
 				t.presSubsOffline("upd", nilPresParams, filter, filter, sess.sid, false)
 			}
-
+		} else if sendAccess && t.cat == types.TopicCatGrp {
+			t.presPubDefaultAccess(asUid, sess.sid)
+		}
+		if sendCommon || sendAccess {
 			t.updated = now
 		}
 		// Notify user's other sessions.
@@ -3624,19 +3634,24 @@ func (t *Topic) replyLeaveUnsub(sess *Session, msg *ClientComMessage, asUid type
 	}
 
 	pud := t.perUser[asUid]
-	// Delete user's subscription from the database; msg could be nil, so cannot use msg.Original.
-	if pud.isChan {
-		// Handle channel reader.
-		err = store.Subs.Delete(types.GrpToChn(t.name), asUid)
-	} else {
-		// Handle subscriber.
-		err = store.Subs.Delete(t.name, asUid)
+	// A newly loaded master does not cache unattached channel readers.
+	if !msg.init {
+		asChan = pud.isChan
 	}
-
+	name := t.name
+	if asChan {
+		name = types.GrpToChn(name)
+	}
+	// The requester's proxy may still have sessions unknown to this master.
+	reply := func(resp *ServerComMessage) {
+		resp.evict, resp.uid = true, asUid
+		sess.queueOut(resp)
+	}
+	err = store.Subs.Delete(name, asUid)
 	if err != nil {
 		if msg.init {
 			if err == types.ErrNotFound {
-				sess.queueOut(InfoNoActionReply(msg, now))
+				reply(InfoNoActionReply(msg, now))
 				err = nil
 			} else {
 				sess.queueOut(ErrUnknownReply(msg, now))
@@ -3646,7 +3661,7 @@ func (t *Topic) replyLeaveUnsub(sess *Session, msg *ClientComMessage, asUid type
 	}
 
 	if msg.init {
-		sess.queueOut(NoErrReply(msg, now))
+		reply(NoErrReply(msg, now))
 	}
 
 	var oldWant types.AccessMode

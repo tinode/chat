@@ -10,12 +10,14 @@ package main
 
 import (
 	"container/list"
+	"crypto/rand"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/tinode/chat/pbx"
+	"github.com/tinode/chat/server/auth"
 	"github.com/tinode/chat/server/logs"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
@@ -61,12 +63,16 @@ func (w *boundedWaitGroup) Wait() {
 // SessionStore holds live sessions. Long polling sessions are stored in a linked list with
 // most recent sessions on top. In addition all sessions are stored in a map indexed by session ID.
 type SessionStore struct {
-	lock sync.Mutex
+	lock      sync.Mutex
+	evictions uint64
+	// Account deletions initiated here, indexed by user ID.
+	deleting sync.Map
 
 	// Support for long polling sessions: a list of sessions sorted by last access time.
 	// Needed for cleaning abandoned sessions.
-	lru      *list.List
-	lifeTime time.Duration
+	lpSessions map[string]*Session // Indexed by public long polling token.
+	lru        *list.List
+	lifeTime   time.Duration
 
 	// All sessions indexed by session ID
 	sessCache map[string]*Session
@@ -94,6 +100,7 @@ func (ss *SessionStore) NewSession(conn any, sid string) (*Session, int) {
 		s.ws = c
 	case http.ResponseWriter:
 		s.proto = LPOLL
+		s.lpToken = rand.Text()
 		// no need to store c for long polling, it changes with every request
 	case *ClusterNode:
 		s.proto = MULTIPLEX
@@ -122,6 +129,10 @@ func (ss *SessionStore) NewSession(conn any, sid string) (*Session, int) {
 	ss.lock.Lock()
 
 	if s.proto == LPOLL {
+		for ss.lpSessions[s.lpToken] != nil {
+			s.lpToken = rand.Text()
+		}
+		ss.lpSessions[s.lpToken] = &s
 		// Only LP sessions need to be sorted by last active
 		s.lpTracker = ss.lru.PushFront(&s)
 	}
@@ -135,8 +146,7 @@ func (ss *SessionStore) NewSession(conn any, sid string) (*Session, int) {
 	for elem := ss.lru.Back(); elem != nil; elem = ss.lru.Back() {
 		sess := elem.Value.(*Session)
 		if sess.lastTouched.Before(expire) {
-			ss.lru.Remove(elem)
-			delete(ss.sessCache, sess.sid)
+			ss.deleteLocked(sess)
 			expired = append(expired, sess)
 		} else {
 			break // don't need to traverse further
@@ -164,16 +174,22 @@ func (ss *SessionStore) Get(sid string) *Session {
 	ss.lock.Lock()
 	defer ss.lock.Unlock()
 
-	if sess := ss.sessCache[sid]; sess != nil {
-		if sess.proto == LPOLL {
-			ss.lru.MoveToFront(sess.lpTracker)
-			sess.lastTouched = time.Now()
-		}
+	return ss.touchLocked(ss.sessCache[sid])
+}
 
-		return sess
+// GetLP looks up a long polling session by its client-facing token only.
+func (ss *SessionStore) GetLP(token string) *Session {
+	ss.lock.Lock()
+	defer ss.lock.Unlock()
+	return ss.touchLocked(ss.lpSessions[token])
+}
+
+func (ss *SessionStore) touchLocked(sess *Session) *Session {
+	if sess != nil && sess.proto == LPOLL {
+		ss.lru.MoveToFront(sess.lpTracker)
+		sess.lastTouched = time.Now()
 	}
-
-	return nil
+	return sess
 }
 
 // Delete removes session from store.
@@ -181,12 +197,20 @@ func (ss *SessionStore) Delete(s *Session) {
 	ss.lock.Lock()
 	defer ss.lock.Unlock()
 
+	if ss.sessCache[s.sid] != s {
+		return
+	}
+	ss.deleteLocked(s)
+	statsSet("LiveSessions", int64(len(ss.sessCache)))
+}
+
+// deleteLocked removes a live session from all indexes with ss.lock held.
+func (ss *SessionStore) deleteLocked(s *Session) {
 	delete(ss.sessCache, s.sid)
 	if s.proto == LPOLL {
+		delete(ss.lpSessions, s.lpToken)
 		ss.lru.Remove(s.lpTracker)
 	}
-
-	statsSet("LiveSessions", int64(len(ss.sessCache)))
 }
 
 // Range calls given function for all sessions. It stops if the function returns false.
@@ -219,10 +243,32 @@ func (ss *SessionStore) Shutdown() {
 	logs.Info.Println("SessionStore shut down, sessions terminated:", len(ss.sessCache))
 }
 
+// admitLogin publishes the authenticated identity under the same lock as eviction.
+// If an eviction overlapped the database reads, repeat them outside the lock.
+func (ss *SessionStore) admitLogin(s *Session, rec *auth.Rec) error {
+	ss.lock.Lock()
+	for {
+		before := ss.evictions
+		ss.lock.Unlock()
+
+		if err := ss.checkLoginState(rec.Uid); err != nil {
+			return err
+		}
+
+		ss.lock.Lock()
+		if before == ss.evictions {
+			s.uid, s.authLvl = rec.Uid, rec.AuthLevel
+			ss.lock.Unlock()
+			return nil
+		}
+	}
+}
+
 // EvictUser terminates all sessions of a given user.
 func (ss *SessionStore) EvictUser(uid types.Uid, skipSid string) {
 	ss.lock.Lock()
 	defer ss.lock.Unlock()
+	ss.evictions++
 
 	// FIXME: this probably needs to be optimized. This may take very long time if the node hosts 100000 sessions.
 	evicted := NoErrEvicted("", "", types.TimeNow())
@@ -231,10 +277,7 @@ func (ss *SessionStore) EvictUser(uid types.Uid, skipSid string) {
 		if s.uid == uid && !s.isMultiplex() && s.sid != skipSid {
 			_, data := s.serialize(evicted)
 			s.stopSession(data)
-			delete(ss.sessCache, s.sid)
-			if s.proto == LPOLL {
-				ss.lru.Remove(s.lpTracker)
-			}
+			ss.deleteLocked(s)
 		}
 	}
 
@@ -254,7 +297,7 @@ func (ss *SessionStore) NodeRestarted(nodeName string, fingerprint int64) {
 		}
 		if s.clnode.fingerprint != fingerprint {
 			s.stopSession(nil)
-			delete(ss.sessCache, s.sid)
+			ss.deleteLocked(s)
 		}
 	}
 
@@ -264,8 +307,9 @@ func (ss *SessionStore) NodeRestarted(nodeName string, fingerprint int64) {
 // NewSessionStore initializes a session store.
 func NewSessionStore(lifetime time.Duration) *SessionStore {
 	ss := &SessionStore{
-		lru:      list.New(),
-		lifeTime: lifetime,
+		lpSessions: make(map[string]*Session),
+		lru:        list.New(),
+		lifeTime:   lifetime,
 
 		sessCache: make(map[string]*Session),
 	}

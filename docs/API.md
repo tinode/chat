@@ -161,7 +161,7 @@ When a connection is first established, the client application can send either a
 Each user is assigned a unique ID. The IDs are composed as `usr` followed by base64-encoded 64-bit numeric value, e.g. `usr2il9suCbuko`. Users also have the following properties:
 
 * `created`: timestamp when the user record was created
-* `updated`: timestamp of when user's `public` or `trusted` was last updated
+* `updated`: timestamp of when user's `public`, `trusted`, or `defacs` was last updated
 * `status`: state of the account
 * `username`: unique string used in `basic` authentication; username is not accessible to other users
 * `defacs`: object describing user's default access mode for peer to peer conversations with authenticated and anonymous users; see [Access control](#access-control) for details
@@ -304,7 +304,7 @@ Topic is a named communication channel for one or more people. Topics have persi
 
 Topic properties independent of the user making the query:
 * `created`: timestamp of topic creation time
-* `updated`: timestamp of when topic's `trusted`, `public`, or `private` was last updated
+* `updated`: timestamp of when topic's `trusted`, `public`, `private`, or `defacs` was last updated
 * `touched`: timestamp of the last message sent to the topic
 * `defacs`: object describing topic's default access mode for authenticated and anonymous users; see [Access control](#access-control) for details
  * `auth`: default access mode for authenticated users

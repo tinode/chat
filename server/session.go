@@ -69,6 +69,9 @@ type Session struct {
 	// Websocket. Set only for websocket sessions.
 	ws *websocket.Conn
 
+	// Secret token returned to long polling clients. Never log it.
+	lpToken string
+
 	// Pointer to session's record in sessionStore. Set only for Long Poll sessions.
 	lpTracker *list.Element
 
@@ -970,11 +973,13 @@ func (s *Session) login(msg *ClientComMessage) {
 		return
 	}
 
-	// If authenticator did not check user state, it returns state "undef". If so, check user state here.
-	if rec.State == types.StateUndefined {
+	// Check state before issuing challenges or validating credentials. Ordinary
+	// logins check the current database state at admission below.
+	validate := rec.Features&auth.FeatureValidated == 0 && len(globals.authValidators[rec.AuthLevel]) > 0
+	if rec.State == types.StateUndefined && (challenge != nil || validate || rec.Features&auth.FeatureNoLogin != 0) {
 		rec.State, err = userGetState(rec.Uid)
 	}
-	if err == nil && rec.State != types.StateOK {
+	if err == nil && rec.State != types.StateUndefined && rec.State != types.StateOK {
 		err = types.ErrPermissionDenied
 	}
 
@@ -991,7 +996,7 @@ func (s *Session) login(msg *ClientComMessage) {
 	}
 
 	var missing []string
-	if rec.Features&auth.FeatureValidated == 0 && len(globals.authValidators[rec.AuthLevel]) > 0 {
+	if validate {
 		var validated []string
 		// Check responses. Ignore invalid responses, just keep cred unvalidated.
 		if validated, _, err = validatedCreds(rec.Uid, rec.AuthLevel, msg.Login.Cred, false); err == nil {
@@ -1088,9 +1093,9 @@ func (s *Session) onLogin(msgID string, timestamp time.Time, rec *auth.Rec, miss
 
 		// Check if the token is suitable for session authentication.
 		if features&auth.FeatureNoLogin == 0 {
-			// Authenticate the session.
-			s.uid = rec.Uid
-			s.authLvl = rec.AuthLevel
+			if err := globals.sessionStore.admitLogin(s, rec); err != nil {
+				return decodeStoreError(err, msgID, timestamp, nil)
+			}
 			// Reset expiration time.
 			rec.Lifetime = 0
 		}

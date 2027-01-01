@@ -1013,7 +1013,7 @@ func (a *adapter) UserDelete(uid t.Uid, hard bool) error {
 		args = append(args, t.StateDeleted)
 	}
 	// Get a list of topic names owned by the user (as 'grp' and 'chn').
-	ownTopics, err := a.topicNamesForUser(query, false, args...)
+	ownTopics, err := a.topicNamesForUser(query, true, args...)
 	if err != nil {
 		return err
 	}
